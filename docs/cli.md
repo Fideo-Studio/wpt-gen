@@ -41,9 +41,10 @@ After generation, `wpt-gen` maps each new test to the features the generator dec
 | Option | Description |
 | :--- | :--- |
 | `--resume` | Resume the workflow from the last successful phase for this feature ID. |
-| `--resume-from` | Resume the workflow explicitly from a specific phase (`context_assembly`, `requirements_extraction`, `coverage_audit`, `planning`, `generation`). |
+| `--resume-from` | Resume the workflow explicitly from a specific phase (`context_assembly`, `requirements_extraction`, `related_tests`, `coverage_audit`, `planning`, `generation`). |
 | `--state-dir` | Directory containing the necessary artifacts to hydrate the requested phase (alias: `--tests-dir`). |
 | `--suggestions-only` | Stop after generating test suggestions. Skip the actual test file generation. |
+| `--find-related-tests` | Before the audit, search WPT for tests of the feature that aren't mapped to it, and audit those too. See [Related Tests](workflow-phases.md#related-tests-related_testspy-with---find-related-tests). |
 | `--brief-suggestions` | Only generate test titles and descriptions for suggestions, omitting detailed test suggestions. |
 | `--yes-tokens` | Automatically confirm all prompts related to LLM token counts. |
 | `--yes-tests` | Automatically confirm and generate all proposed test suggestions without prompting. |
@@ -82,7 +83,7 @@ After generation, `wpt-gen` maps each new test to the features the generator dec
 | `--run-on-browser` | Browser to use for the local WPT test runner (`chrome`, `firefox`, `safari`). |
 | `--run-on-channel` | Release channel to use for the local WPT test runner (`canary`, `nightly`, `stable`, `dev`). |
 
-Generated tests run through WPT's `./wpt run`, which can download a browser into the checkout's virtualenv. With the defaults, run `./wpt install --channel canary chrome browser` once in the WPT checkout. Run `./wpt` with the same `python3` that wpt-gen uses (for example, with wpt-gen's virtualenv active): WPT rebuilds its virtualenv, and removes any browser downloaded into it, when the Python changes. Safari also needs `safaridriver --enable` and WPT's `/etc/hosts` entries (`./wpt make-hosts-file`).
+Generated tests run through WPT's `./wpt run`, which can download a browser into the checkout's virtualenv. With the defaults, run `./wpt install --channel canary chrome browser` once in the WPT checkout. wpt-gen runs `./wpt` with its own Python. Run `./wpt` by hand with that Python too (for example, with wpt-gen's virtualenv active): WPT rebuilds its virtualenv, and removes any browser downloaded into it, when the Python changes. Safari also needs `safaridriver --enable` and WPT's `/etc/hosts` entries (`./wpt make-hosts-file`).
 
 ---
 
