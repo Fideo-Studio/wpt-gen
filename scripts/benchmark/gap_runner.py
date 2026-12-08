@@ -30,12 +30,11 @@ import shutil
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
-from xml.etree import ElementTree
 
 _SCRIPTS_DIR = str(Path(__file__).resolve().parent.parent)
 if _SCRIPTS_DIR not in sys.path:
@@ -62,12 +61,7 @@ from benchmark.gap_scoring import (  # noqa: E402
     resolve_run_model_provider,
     summarize_flip_rates,
 )
-from wptgen.phases.report_render import (  # noqa: E402
-    RequirementAudit,
-    parse_audit_worksheet,
-    parse_test_suggestions,
-)
-from wptgen.utils import extract_xml_tag, parse_suggestions  # noqa: E402
+from wptgen.phases.report_render import RequirementAudit  # noqa: E402
 
 MAX_RETRIES = 3
 BASE_BACKOFF_SECONDS = 5.0
@@ -254,189 +248,142 @@ def run_gap_audit(
         _record_error(rep_dir, str(exc))
 
 
-def _requirement_rows(path: Path) -> list[dict[str, str]]:
-    """Read extracted requirements, supporting both the XML and list shapes."""
-    data: Any = json.loads(path.read_text(encoding="utf-8"))
-    if isinstance(data, dict) and "requirements_xml" in data:
-        xml = str(data.get("requirements_xml") or "")
-        try:
-            root = ElementTree.fromstring(f"<root>{xml}</root>")
-        except ElementTree.ParseError as exc:
-            raise GapHarnessError(f"invalid requirements XML: {path}") from exc
-        return [
-            {
-                "id": str(node.get("id") or ""),
-                "spec_quote": str(node.findtext("spec_quote") or ""),
-            }
-            for node in root.iter("requirement")
-        ]
-    if isinstance(data, list):
-        return [
-            {
-                "id": str(row.get("id") or ""),
-                "spec_quote": str(row.get("spec_quote") or ""),
-            }
-            for row in data
-        ]
-    raise GapHarnessError(f"unsupported requirements.json shape: {path}")
-
-
-def _audit_text(run_dir: Path) -> str:
-    """Read the audit response from a run dir, JSON-wrapped or raw XML."""
-    path = run_dir / "test_suggestions.json"
+def _read_object(path: Path, label: str) -> dict[str, Any]:
+    """Read a structured JSON object, failing loudly on a missing or bad file."""
     if not path.exists():
-        return ""
-    raw = path.read_text(encoding="utf-8")
+        raise GapHarnessError(f"missing {label}: {path}")
     try:
-        data: Any = json.loads(raw)
-    except json.JSONDecodeError:
-        return raw
-    if isinstance(data, dict):
-        return str(data.get("audit_response") or "")
-    return raw
+        data: Any = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise GapHarnessError(f"invalid {label}: {path}") from exc
+    if not isinstance(data, dict):
+        raise GapHarnessError(f"unsupported {label} shape: {path}")
+    return data
 
 
-def _normalize_text(text: str) -> str:
-    """Collapse whitespace for permissive suggestion-to-requirement matching."""
-    return " ".join(text.split())
-
-
-def map_suggestions_to_requirements(
-    audit: str,
-    rows: list[RequirementAudit],
-    quotes_by_id: dict[str, str],
-) -> dict[str, list[str]]:
-    """Map audit suggestions onto the UNCOVERED requirement IDs."""
-    suggestions_xml = extract_xml_tag(audit, "test_suggestions") or audit
-    suggestions = parse_test_suggestions(suggestions_xml)
-    raw_blocks = parse_suggestions(suggestions_xml)
-    candidates: list[dict[str, Any]] = []
-    for index, suggestion in enumerate(suggestions):
-        raw = raw_blocks[index] if index < len(raw_blocks) else ""
-        candidates.append(
-            {
-                "requirement_id": extract_xml_tag(raw, "requirement_id") or "",
-                "description": suggestion.description,
-                "spec_quote": extract_xml_tag(raw, "spec_quote") or "",
-                "used": False,
-            }
-        )
-
-    mapped: dict[str, list[str]] = {}
-
-    def assign(req_id: str, candidate: dict[str, Any]) -> None:
-        mapped.setdefault(req_id, []).append(candidate["description"])
-        candidate["used"] = True
-
-    def first_unused(
-        predicate: Callable[[dict[str, Any]], bool],
-    ) -> dict[str, Any] | None:
-        return next(
-            (c for c in candidates if not c["used"] and predicate(c)), None
-        )
-
-    def by_requirement_id(
-        req_id: str,
-    ) -> Callable[[dict[str, Any]], bool]:
-        def predicate(candidate: dict[str, Any]) -> bool:
-            return str(candidate["requirement_id"]) == req_id
-
-        return predicate
-
-    def by_spec_quote(expected: str) -> Callable[[dict[str, Any]], bool]:
-        def predicate(candidate: dict[str, Any]) -> bool:
-            return _normalize_text(candidate["spec_quote"]) == expected
-
-        return predicate
-
-    def by_description(expected: str) -> Callable[[dict[str, Any]], bool]:
-        def predicate(candidate: dict[str, Any]) -> bool:
-            return _normalize_text(candidate["description"]) == expected
-
-        return predicate
-
-    uncovered = [row for row in rows if row.status == "UNCOVERED"]
-    for row in uncovered:
-        candidate = first_unused(by_requirement_id(row.id))
-        if candidate is not None:
-            assign(row.id, candidate)
-    for row in uncovered:
-        if mapped.get(row.id):
-            continue
-        quote = _normalize_text(quotes_by_id.get(row.id, ""))
-        if not quote:
-            continue
-        candidate = first_unused(by_spec_quote(quote))
-        if candidate is not None:
-            assign(row.id, candidate)
-    for row in uncovered:
-        if mapped.get(row.id):
-            continue
-        description = _normalize_text(row.text)
-        if not description:
-            continue
-        candidate = first_unused(by_description(description))
-        if candidate is not None:
-            assign(row.id, candidate)
-    for row, candidate in zip(
-        (r for r in uncovered if not mapped.get(r.id)),
-        (c for c in candidates if not c["used"]),
-        strict=False,
+def _structured_list(
+    data: dict[str, Any], key: str, path: Path
+) -> list[dict[str, Any]]:
+    """Return a list of objects from one structured artifact field."""
+    items = data.get(key)
+    if not isinstance(items, list) or not all(
+        isinstance(item, dict) for item in items
     ):
-        assign(row.id, candidate)
-    for candidate in candidates:
-        if not candidate["used"]:
-            mapped.setdefault(UNMAPPED_SUGGESTIONS_KEY, []).append(
-                candidate["description"]
+        raise GapHarnessError(f"missing {key}[] in {path}")
+    return items
+
+
+def _requirement_rows(
+    requirements: list[dict[str, Any]],
+) -> list[RequirementAudit]:
+    """Build audit rows from each requirement's recorded verdict."""
+    rows: list[RequirementAudit] = []
+    for requirement in requirements:
+        req_id = str(requirement.get("id") or "")
+        status = str(requirement.get("status") or "").upper()
+        if not req_id or not status:
+            continue
+        rows.append(
+            RequirementAudit(
+                id=req_id,
+                category=str(requirement.get("category") or ""),
+                text=str(requirement.get("description") or ""),
+                status=status,
+                tests=[
+                    str(test) for test in requirement.get("tests") or [] if test
+                ],
             )
-    return mapped
+        )
+    return rows
 
 
-def load_repeat_inputs(
-    run_dir: Path, feature: str
-) -> tuple[GapPayload, set[str], list[str], str, list[str]]:
-    """Build the scorer inputs from one black-box repeat directory."""
-    req_path = run_dir / "requirements.json"
-    if not req_path.exists():
-        raise GapHarnessError(f"missing requirements.json: {run_dir}")
-    requirements = _requirement_rows(req_path)
-    input_ids = {row["id"] for row in requirements if row["id"]}
-    quotes = [row["spec_quote"] for row in requirements if row["spec_quote"]]
-    quotes_by_id = {
-        row["id"]: row["spec_quote"]
-        for row in requirements
-        if row["id"] and row["spec_quote"]
+def _suggestions_by_requirement(
+    suggestions: list[dict[str, Any]],
+) -> dict[str, list[str]]:
+    """Group each structured suggestion's description by requirement ID."""
+    grouped: dict[str, list[str]] = {}
+    for suggestion in suggestions:
+        requirement_id = str(suggestion.get("requirement_id") or "")
+        description = str(suggestion.get("description") or "")
+        key = requirement_id or UNMAPPED_SUGGESTIONS_KEY
+        grouped.setdefault(key, []).append(description)
+    return grouped
+
+
+def _batch_paths(
+    requirements: list[dict[str, Any]],
+    suggestions: list[dict[str, Any]],
+) -> set[str]:
+    """Collect the tests the audit saw from the structured artifacts.
+
+    Structured state records cited tests on requirements and, for uncovered
+    requirements, the related tests and target directory of each suggestion.
+    Their union is the available evidence that a test batch was injected.
+    """
+    paths: set[str] = set()
+    for requirement in requirements:
+        paths.update(
+            str(test) for test in requirement.get("tests") or [] if test
+        )
+    for suggestion in suggestions:
+        paths.update(
+            str(test) for test in suggestion.get("related_tests") or [] if test
+        )
+        target = suggestion.get("target_directory")
+        if target:
+            paths.add(str(target))
+    return paths
+
+
+def load_repeat_inputs(run_dir: Path) -> tuple[GapPayload, set[str]]:
+    """Build the scorer inputs from one run's structured artifacts.
+
+    Reads only ``requirements.json`` and ``test_suggestions.json``; the audit
+    worksheet, suggestion XML, and resume state are not consulted.
+    """
+    requirements_path = run_dir / "requirements.json"
+    suggestions_path = run_dir / "test_suggestions.json"
+    requirements = _structured_list(
+        _read_object(requirements_path, "requirements.json"),
+        "requirements",
+        requirements_path,
+    )
+    suggestions = _structured_list(
+        _read_object(suggestions_path, "test_suggestions.json"),
+        "suggestions",
+        suggestions_path,
+    )
+
+    input_ids = {
+        str(requirement["id"])
+        for requirement in requirements
+        if requirement.get("id")
     }
-
-    resume_path = run_dir / f"resume_{feature}.json"
-    resume: Any = json.loads(resume_path.read_text(encoding="utf-8"))
-    spec_contents = resume.get("spec_contents") or {}
-    snapshot = "\n".join(str(value) for value in spec_contents.values())
-    context = resume.get("wpt_context") or {}
-    batch_paths = set(context.get("test_contents") or {})
-
-    audit = _audit_text(run_dir)
-    worksheet = extract_xml_tag(audit, "audit_worksheet") or ""
-    rows = parse_audit_worksheet(worksheet)
-    suggestions_by_requirement = map_suggestions_to_requirements(
-        audit, rows, quotes_by_id
-    )
-
-    partitions = sorted(run_dir.glob("audit_partition_*.md"))
-    partition_texts = (
-        [path.read_text(encoding="utf-8") for path in partitions]
-        if partitions
-        else [worksheet]
-    )
+    quotes = [
+        str(requirement["spec_quote"])
+        for requirement in requirements
+        if requirement.get("spec_quote")
+    ]
+    quotes_by_id = {
+        str(requirement["id"]): str(requirement["spec_quote"])
+        for requirement in requirements
+        if requirement.get("id") and requirement.get("spec_quote")
+    }
+    spec_urls_by_id = {
+        str(requirement["id"]): str(requirement["spec_url"])
+        for requirement in requirements
+        if requirement.get("id") and requirement.get("spec_url")
+    }
 
     payload: GapPayload = {
-        "rows": rows,
-        "suggestions_by_requirement": suggestions_by_requirement,
-        "batch_paths": batch_paths,
+        "rows": _requirement_rows(requirements),
+        "suggestions_by_requirement": _suggestions_by_requirement(suggestions),
+        "batch_paths": _batch_paths(requirements, suggestions),
         "spec_quotes": quotes,
         "spec_quotes_by_requirement": quotes_by_id,
+        "spec_urls_by_requirement": spec_urls_by_id,
     }
-    return payload, input_ids, quotes, snapshot, partition_texts
+    return payload, input_ids
 
 
 def discover_gap_runs(
@@ -548,13 +495,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     mechanical_failures = 0
     for entry, rep, rep_dir in tasks:
         try:
-            (
-                payload,
-                input_ids,
-                quotes,
-                snapshot,
-                partition_texts,
-            ) = load_repeat_inputs(rep_dir, entry.id)
+            payload, input_ids = load_repeat_inputs(rep_dir)
         except (GapHarnessError, OSError, json.JSONDecodeError) as exc:
             mechanical_failures += 1
             sys.stderr.write(f"[warn] {entry.id} rep-{rep}: {exc}\n")
@@ -562,16 +503,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         frozen_ids_by_entry[entry.id] = input_ids
         repeats_by_entry.setdefault(entry.id, {})[f"rep-{rep}"] = payload
         mechanical_failures += len(
-            check_run_mechanics(
-                rep_dir,
-                payload,
-                input_ids,
-                quotes,
-                snapshot,
-                pin,
-                canary,
-                partition_texts,
-            )
+            check_run_mechanics(rep_dir, payload, input_ids, pin, canary)
         )
 
     model, provider = resolve_run_model_provider(

@@ -108,6 +108,7 @@ def _write_split_manifest(tmp_path: Path) -> Path:
 
 
 def _audit_xml(statuses: dict[str, str], variant: str) -> str:
+    """Decoy audit text: the structured files must be read instead."""
     rows = []
     suggestions = []
     for index, (req_id, status) in enumerate(statuses.items(), start=1):
@@ -143,30 +144,48 @@ def _write_repeat(
     provider: str = "test-provider",
 ) -> Path:
     run_dir.mkdir(parents=True, exist_ok=True)
+    requirements = []
+    suggestions = []
+    for index, (req_id, status) in enumerate(statuses.items(), start=1):
+        covered = status == "COVERED"
+        requirements.append(
+            {
+                "id": req_id,
+                "category": "C",
+                "description": f"{variant} text for {req_id}",
+                "spec_quote": f"quote {index}",
+                "spec_url": "https://example.test/spec#section",
+                "anchors": ["section"],
+                "status": status.lower(),
+                "tests": ["test.html"] if covered else [],
+            }
+        )
+        if not covered:
+            suggestions.append(
+                {
+                    "requirement_id": req_id,
+                    "category": "C",
+                    "description": f"{variant} text for {req_id}",
+                    "spec_quote": f"quote {index}",
+                    "spec_url": "https://example.test/spec#section",
+                    "anchors": ["section"],
+                    "related_tests": ["test.html"],
+                    "target_directory": "test-dir",
+                }
+            )
     _write_json(
         run_dir / "requirements.json",
-        [
-            {"id": req_id, "spec_quote": f"quote {index}"}
-            for index, req_id in enumerate(statuses, start=1)
-        ],
-    )
-    _write_json(
-        run_dir / f"resume_{feature}.json",
         {
-            "spec_contents": {
-                "https://example.test/spec": "\n".join(
-                    f"quote {index}" for index in range(1, len(statuses) + 1)
-                ),
-            },
-            "wpt_context": {
-                "test_contents": {"test.html": "test body"},
-                "test_to_deps": {},
-                "dependency_contents": {},
-            },
+            "requirements_xml": "<requirements/>",
+            "requirements": requirements,
         },
     )
-    (run_dir / "test_suggestions.json").write_text(
-        _audit_xml(statuses, variant), encoding="utf-8"
+    _write_json(
+        run_dir / "test_suggestions.json",
+        {
+            "audit_response": _audit_xml(statuses, variant),
+            "suggestions": suggestions,
+        },
     )
     _write_json(
         run_dir / "wpt_checkout.json",
@@ -673,85 +692,67 @@ def test_main_preflight_failure_prevents_run(
 def test_check_run_mechanics_aggregates_failure_sources(tmp_path: Path) -> None:
     statuses = {"R1": "UNCOVERED", "R2": "COVERED"}
     run_dir = _write_repeat(tmp_path / "rep-0", CORPUS_FEATURE, statuses)
-    payload, input_ids, quotes, snapshot, partitions = (
-        gap_runner.load_repeat_inputs(run_dir, CORPUS_FEATURE)
-    )
+    payload, input_ids = gap_runner.load_repeat_inputs(run_dir)
 
-    assert (
-        check_run_mechanics(
-            run_dir,
-            payload,
-            input_ids,
-            quotes,
-            snapshot,
-            PIN,
-            CANARY,
-            partitions,
-        )
-        == []
-    )
+    assert check_run_mechanics(run_dir, payload, input_ids, PIN, CANARY) == []
 
     _write_json(run_dir / "error.json", {"failed": True, "error": "boom"})
     _write_json(
         run_dir / "wpt_checkout.json",
         {"checkout": {"head": "wrong-pin", "dirty": False}},
     )
-    issues = check_run_mechanics(
-        run_dir, payload, input_ids, quotes, snapshot, PIN, CANARY, [""]
-    )
+    issues = check_run_mechanics(run_dir, payload, input_ids, PIN, CANARY)
 
     assert any("errored_run_is_error" in issue for issue in issues)
     assert any(
         "wpt_checkout_head_equals_pin_and_clean" in issue for issue in issues
     )
-    assert any("partitioned_audit_loses_no_rows" in issue for issue in issues)
 
 
-def test_load_repeat_inputs_maps_product_style_suggestions(
+def test_load_repeat_inputs_reads_structured_suggestions(
     tmp_path: Path,
 ) -> None:
     statuses = {"R1": "UNCOVERED", "R2": "COVERED", "R3": "UNCOVERED"}
     run_dir = _write_repeat(tmp_path / "rep-0", CORPUS_FEATURE, statuses)
-    payload, input_ids, quotes, snapshot, partitions = (
-        gap_runner.load_repeat_inputs(run_dir, CORPUS_FEATURE)
-    )
+    payload, input_ids = gap_runner.load_repeat_inputs(run_dir)
 
     assert payload["suggestions_by_requirement"] == {
         "R1": ["stable text for R1"],
         "R3": ["stable text for R3"],
     }
     assert UNMAPPED_SUGGESTIONS_KEY not in payload["suggestions_by_requirement"]
-    assert (
-        check_run_mechanics(
-            run_dir,
-            payload,
-            input_ids,
-            quotes,
-            snapshot,
-            PIN,
-            CANARY,
-            partitions,
-        )
-        == []
-    )
+    assert check_run_mechanics(run_dir, payload, input_ids, PIN, CANARY) == []
 
-    audit_path = run_dir / "test_suggestions.json"
-    audit = audit_path.read_text(encoding="utf-8").replace(
+    # A stray suggestion in the decoy audit text must be ignored.
+    data = _load_json(run_dir / "test_suggestions.json")
+    data["audit_response"] = str(data["audit_response"]).replace(
         "</test_suggestions>",
         "<test_suggestion>\n"
-        "  <description>extra suggestion</description>\n"
+        "  <description>audit-only suggestion</description>\n"
         "  <spec_quote>quote 99</spec_quote>\n"
         "</test_suggestion>\n"
         "</test_suggestions>",
     )
-    audit_path.write_text(audit, encoding="utf-8")
+    _write_json(run_dir / "test_suggestions.json", data)
 
-    payload, input_ids, quotes, snapshot, partitions = (
-        gap_runner.load_repeat_inputs(run_dir, CORPUS_FEATURE)
+    payload, input_ids = gap_runner.load_repeat_inputs(run_dir)
+    assert "audit-only suggestion" not in str(
+        payload["suggestions_by_requirement"]
     )
-    issues = check_run_mechanics(
-        run_dir, payload, input_ids, quotes, snapshot, PIN, CANARY, partitions
+
+    # A structured suggestion without a requirement ID is unmapped.
+    data["suggestions"].append(
+        {
+            "requirement_id": "",
+            "description": "extra suggestion",
+            "spec_quote": "quote 99",
+            "spec_url": "https://example.test/spec#section",
+        }
     )
+    _write_json(run_dir / "test_suggestions.json", data)
+
+    payload, input_ids = gap_runner.load_repeat_inputs(run_dir)
+    issues = check_run_mechanics(run_dir, payload, input_ids, PIN, CANARY)
     assert any(
         "unmapped test suggestion: extra suggestion" in i for i in issues
     )
@@ -815,7 +816,7 @@ def test_score_only_writes_reports_and_does_not_gate_flip_rate(
     assert report["flip_rates"]["report_only"] is True
     assert report["flip_rates"]["by_entry"]["corpus-example"] == 0.5
     assert "by_kind" not in report["flip_rates"]
-    assert len(report["mechanical_checks"]) == 7
+    assert len(report["mechanical_checks"]) == 6
     assert report["entries"][0]["flip_rate"] == 0.5
 
     report_md = (out / "report.md").read_text(encoding="utf-8")

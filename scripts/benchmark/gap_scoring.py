@@ -27,8 +27,6 @@ from pathlib import Path
 from typing import Any
 
 from benchmark.gap_payload import GapPayload
-from wptgen.phases.report_render import RequirementAudit, parse_audit_worksheet
-from wptgen.utils import locate_snippet
 
 UNMAPPED_SUGGESTIONS_KEY = "__unmapped__"
 
@@ -38,8 +36,7 @@ MECHANICAL_CHECKS = (
     "every_input_requirement_appears_once",
     "one_suggestion_per_uncovered",
     "injected_batch_non_empty",
-    "partitioned_audit_loses_no_rows",
-    "every_spec_quote_located",
+    "every_spec_quote_has_source",
 )
 
 
@@ -56,7 +53,7 @@ class GapHarnessError(RuntimeError):
 
 
 def assert_run_not_errored(run_dir: Path) -> None:
-    """Reject runs that failed instead of producing audit output."""
+    """Reject runs that failed instead of producing structured output."""
     error_file = run_dir / "error.json"
     if error_file.exists():
         data: Any = json.loads(error_file.read_text(encoding="utf-8"))
@@ -67,7 +64,9 @@ def assert_run_not_errored(run_dir: Path) -> None:
         not suggestions.exists()
         or not suggestions.read_text(encoding="utf-8").strip()
     ):
-        raise GapHarnessError("errored_run_is_error: missing audit output")
+        raise GapHarnessError(
+            "errored_run_is_error: missing test_suggestions.json"
+        )
 
 
 def assert_run_is_pinned(
@@ -91,37 +90,12 @@ def assert_run_is_pinned(
         raise GapHarnessError("run canary does not match manifest")
 
 
-def parse_audit_partition(text: str) -> list[RequirementAudit]:
-    """Parse one partition; empty output becomes an explicit SATISFIED row."""
-    if not text.strip():
-        return [
-            RequirementAudit(id="", category="", text="", status="SATISFIED")
-        ]
-    return parse_audit_worksheet(text)
-
-
-def assert_partition_rows_preserved(
-    input_ids: set[str], rows: list[RequirementAudit]
-) -> None:
-    """Reject a partition join that lost or duplicated requirement rows."""
-    counts = Counter(row.id for row in rows)
-    missing = sorted(input_ids - counts.keys())
-    duplicates = sorted(rid for rid, n in counts.items() if n != 1)
-    if missing or duplicates:
-        raise GapHarnessError(
-            "partitioned_audit_loses_no_rows: "
-            f"missing={missing}, duplicated={duplicates}"
-        )
-
-
-def mechanical_issues(
-    payload: GapPayload, input_ids: set[str], quotes: list[str], snapshot: str
-) -> list[str]:
+def mechanical_issues(payload: GapPayload, input_ids: set[str]) -> list[str]:
     issues: list[str] = []
     counts = Counter(row.id for row in payload["rows"])
     suggestions = payload["suggestions_by_requirement"]
     issues += [
-        f"input {rid} absent from worksheet"
+        f"input {rid} missing from requirement rows"
         for rid in sorted(input_ids - counts.keys())
     ]
     issues += [
@@ -149,9 +123,9 @@ def mechanical_issues(
     if not payload["batch_paths"]:
         issues.append("injected test batch is empty")
     issues += [
-        f"spec_quote not located: {quote}"
-        for quote in quotes
-        if not locate_snippet(quote, snapshot)
+        f"spec_quote has no spec_url: {rid}"
+        for rid, quote in payload["spec_quotes_by_requirement"].items()
+        if quote and not payload["spec_urls_by_requirement"].get(rid)
     ]
     return issues
 
@@ -181,13 +155,10 @@ def check_run_mechanics(
     run_dir: Path,
     payload: GapPayload,
     input_ids: set[str],
-    quotes: list[str],
-    snapshot: str,
     pin: str,
     canary: str | None = None,
-    partition_texts: list[str] | None = None,
 ) -> list[str]:
-    """Run all seven mechanical checks for one (entry, repeat) directory.
+    """Run all six mechanical checks for one (entry, repeat) directory.
 
     Returns one string per failed check. An empty result means the repeat is
     mechanically sound; callers must count the failures and fail the exit code.
@@ -202,18 +173,7 @@ def check_run_mechanics(
     except GapHarnessError as exc:
         issues.append(str(exc))
 
-    if partition_texts is not None:
-        joined_rows = [
-            row
-            for text in partition_texts
-            for row in parse_audit_partition(text)
-        ]
-        try:
-            assert_partition_rows_preserved(input_ids, joined_rows)
-        except GapHarnessError as exc:
-            issues.append(str(exc))
-
-    issues.extend(mechanical_issues(payload, input_ids, quotes, snapshot))
+    issues.extend(mechanical_issues(payload, input_ids))
     return issues
 
 

@@ -26,3 +26,6 @@ class GapPayload(TypedDict):
     batch_paths: set[str]
     spec_quotes: list[str]
     spec_quotes_by_requirement: dict[str, str]
+    # Each requirement's spec URL, set when wpt-gen located its quote while
+    # extracting requirements. A quote without one was never located.
+    spec_urls_by_requirement: dict[str, str]

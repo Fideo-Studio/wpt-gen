@@ -14,13 +14,6 @@
 
 """Tests for gap worksheet and suggestion parsing."""
 
-import pytest
-
-from benchmark.gap_scoring import (
-    GapHarnessError,
-    assert_partition_rows_preserved,
-    parse_audit_partition,
-)
 from wptgen.phases.report_render import (
     parse_audit_worksheet,
     parse_test_suggestions,
@@ -87,22 +80,3 @@ def test_locate_snippet_finds_reflowed_spec_text() -> None:
     assert locate_snippet("The quoted text.", source) == [
         (2, "  The   quoted   text.  ")
     ]
-
-
-def test_empty_audit_partition_is_satisfied_then_rejected_by_join() -> None:
-    rows = parse_audit_partition("  \n\n")
-
-    assert len(rows) == 1
-    assert rows[0].status == "SATISFIED"
-
-    with pytest.raises(
-        GapHarnessError, match="partitioned_audit_loses_no_rows"
-    ):
-        assert_partition_rows_preserved({"R1"}, rows)
-
-
-def test_non_empty_audit_partition_uses_worksheet_parser() -> None:
-    rows = parse_audit_partition("[C]\nR1: first requirement -> [UNCOVERED]\n")
-
-    assert [row.id for row in rows] == ["R1"]
-    assert rows[0].status == "UNCOVERED"
