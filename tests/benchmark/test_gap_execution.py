@@ -231,26 +231,51 @@ def test_assert_no_generation_rejects_generated_artifacts(
         gap_runner.assert_no_generation(tmp_path)
 
 
-def test_gap_cli_args_never_enables_generation() -> None:
+def test_gap_cli_args_pins_inputs_and_never_enables_generation() -> None:
+    entry = GapEntry(
+        id=CORPUS_FEATURE,
+        catalog=f"{CORPUS_FEATURE}.yaml",
+        spec_urls=[
+            PinnedSpecUrl(
+                url="https://example.test/spec#section",
+                sha256="<sha256>",
+            ),
+            PinnedSpecUrl(
+                url="https://example.test/other#anchor",
+                sha256="<sha256>",
+            ),
+        ],
+    )
     command = gap_runner.gap_cli_args(
-        CORPUS_FEATURE,
+        entry,
+        WEB_FEATURES_PIN,
         Path("/state/rep-0"),
         Path("/wpt"),
         config=Path("/wpt-gen.yml"),
         provider="gemini",
     )
 
-    assert command[:4] == ["wpt-gen", "generate", CORPUS_FEATURE, "--wpt-dir"]
-    assert "--suggestions-only" in command
-    assert "--resume-from" not in command
-    assert command[command.index("--state-dir") + 1] == "/state/rep-0"
-    assert "--no-cache" in command
-    assert "--yes-tokens" in command
-    assert command[command.index("--config") + 1] == "/wpt-gen.yml"
-    assert command[command.index("--provider") + 1] == "gemini"
-    assert "--model" not in command
-    assert "--yes-tests" not in command
-    assert "--output-dir" not in command
+    assert command == [
+        "wpt-gen",
+        "generate",
+        CORPUS_FEATURE,
+        "--wpt-dir",
+        "/wpt",
+        "--suggestions-only",
+        "--state-dir",
+        "/state/rep-0",
+        "--no-cache",
+        "--yes-tokens",
+        "-u",
+        "https://example.test/spec#section,"
+        "https://example.test/other#anchor",
+        "--web-features-ref",
+        WEB_FEATURES_PIN,
+        "--config",
+        "/wpt-gen.yml",
+        "--provider",
+        "gemini",
+    ]
 
 
 def test_run_gap_audit_records_black_box_metadata(
@@ -277,6 +302,7 @@ def test_run_gap_audit_records_black_box_metadata(
         tmp_path / "wpt",
         pin=PIN,
         canary=CANARY,
+        web_features_commit=WEB_FEATURES_PIN,
         provider="gemini",
         model="gemini-2.5",
     )
@@ -293,7 +319,8 @@ def test_run_gap_audit_records_black_box_metadata(
     }
     command = run_mock.call_args.args[0]
     assert command == gap_runner.gap_cli_args(
-        entry.id,
+        entry,
+        WEB_FEATURES_PIN,
         rep_dir,
         tmp_path / "wpt",
         provider="gemini",
@@ -334,6 +361,7 @@ def test_run_gap_audit_retries_rate_limits(
         tmp_path / "wpt",
         pin=PIN,
         canary=CANARY,
+        web_features_commit=WEB_FEATURES_PIN,
     )
 
     assert run_mock.call_count == 2
@@ -368,6 +396,7 @@ def test_run_gap_audit_retries_rate_limits_on_stdout(
         tmp_path / "wpt",
         pin=PIN,
         canary=CANARY,
+        web_features_commit=WEB_FEATURES_PIN,
     )
 
     assert run_mock.call_count == 2
@@ -401,6 +430,7 @@ def test_run_gap_audit_does_not_retry_exhausted_billing(
         tmp_path / "wpt",
         pin=PIN,
         canary=CANARY,
+        web_features_commit=WEB_FEATURES_PIN,
     )
 
     assert run_mock.call_count == 1
@@ -431,6 +461,7 @@ def test_run_gap_audit_records_generation_as_error(
         tmp_path / "wpt",
         pin=PIN,
         canary=CANARY,
+        web_features_commit=WEB_FEATURES_PIN,
     )
 
     error = _load_json(rep_dir / "error.json")
@@ -455,6 +486,7 @@ def test_run_gap_audit_rejects_non_empty_repeat_dir(
         tmp_path / "wpt",
         pin=PIN,
         canary=CANARY,
+        web_features_commit=WEB_FEATURES_PIN,
     )
 
     assert run_mock.call_count == 0
@@ -515,6 +547,14 @@ def test_main_runs_black_box_and_writes_reports(
     assert "--resume-from" not in commands[0]
     assert commands[0][commands[0].index("--state-dir") + 1] == str(
         out / "runs" / "corpus-example" / "rep-0"
+    )
+    assert (
+        commands[0][commands[0].index("-u") + 1]
+        == "https://example.test/spec#section"
+    )
+    assert (
+        commands[0][commands[0].index("--web-features-ref") + 1]
+        == WEB_FEATURES_PIN
     )
 
     score = _load_json(out / "score.json")

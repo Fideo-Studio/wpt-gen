@@ -88,7 +88,8 @@ def assert_no_generation(run_dir: Path) -> None:
 
 
 def gap_cli_args(
-    entry_id: str,
+    entry: GapEntry,
+    web_features_commit: str,
     rep_dir: Path,
     wpt_dir: Path,
     config: Path | None = None,
@@ -98,7 +99,7 @@ def gap_cli_args(
     cmd = [
         "wpt-gen",
         "generate",
-        entry_id,
+        entry.id,
         "--wpt-dir",
         str(wpt_dir),
         "--suggestions-only",
@@ -106,6 +107,10 @@ def gap_cli_args(
         str(rep_dir),
         "--no-cache",
         "--yes-tokens",
+        "-u",
+        ",".join(spec.url for spec in entry.spec_urls),
+        "--web-features-ref",
+        web_features_commit,
     ]
     if config is not None:
         cmd.extend(["--config", str(config)])
@@ -177,6 +182,7 @@ def run_gap_audit(
     *,
     pin: str,
     canary: str,
+    web_features_commit: str,
     config: Path | None = None,
     provider: str | None = None,
     model: str | None = None,
@@ -188,7 +194,12 @@ def run_gap_audit(
         assert_no_generation(rep_dir)
 
         cmd = gap_cli_args(
-            entry.id, rep_dir, wpt_dir, config=config, provider=provider
+            entry,
+            web_features_commit,
+            rep_dir,
+            wpt_dir,
+            config=config,
+            provider=provider,
         )
         completed: subprocess.CompletedProcess[str] | None = None
         for attempt in range(MAX_RETRIES):
@@ -382,7 +393,7 @@ def map_suggestions_to_requirements(
 
 
 def load_repeat_inputs(
-    run_dir: Path, entry_id: str
+    run_dir: Path, feature: str
 ) -> tuple[GapPayload, set[str], list[str], str, list[str]]:
     """Build the scorer inputs from one black-box repeat directory."""
     req_path = run_dir / "requirements.json"
@@ -397,7 +408,7 @@ def load_repeat_inputs(
         if row["id"] and row["spec_quote"]
     }
 
-    resume_path = run_dir / f"resume_{entry_id}.json"
+    resume_path = run_dir / f"resume_{feature}.json"
     resume: Any = json.loads(resume_path.read_text(encoding="utf-8"))
     spec_contents = resume.get("spec_contents") or {}
     snapshot = "\n".join(str(value) for value in spec_contents.values())
@@ -495,6 +506,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     manifest = load_gap_manifest(args.manifest)
     pin = manifest.wpt_upstream_commit
     canary = manifest.canary
+    web_features_commit = manifest.web_features_commit
     selected = select_gap_entries(manifest, args.feature_set)
     repeats = args.repeats
     if args.score_only:
@@ -521,6 +533,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     args.wpt_dir,
                     pin=pin,
                     canary=canary,
+                    web_features_commit=web_features_commit,
                     config=args.config,
                     provider=args.provider,
                     model=args.model,
