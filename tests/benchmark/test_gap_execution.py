@@ -235,6 +235,26 @@ def _load_json(path: Path) -> Any:
     return result
 
 
+def _write_model_config(tmp_path: Path) -> Path:
+    config = tmp_path / "wpt-gen.yml"
+    config.write_text(
+        "default_provider: gemini\n"
+        "providers:\n"
+        "  gemini:\n"
+        "    categories:\n"
+        "      reasoning: gemini-reasoning\n"
+        "      lightweight: gemini-light\n"
+        "  openai:\n"
+        "    categories:\n"
+        "      reasoning: openai-reasoning\n"
+        "      lightweight: openai-light\n"
+        "phase_model_mapping:\n"
+        "  coverage_audit: reasoning\n",
+        encoding="utf-8",
+    )
+    return config
+
+
 def test_assert_no_generation_rejects_generated_artifacts(
     tmp_path: Path,
 ) -> None:
@@ -302,6 +322,7 @@ def test_run_gap_audit_records_black_box_metadata(
 ) -> None:
     entry = _entry()
     rep_dir = tmp_path / "runs" / "corpus-example" / "rep-0"
+    config = _write_model_config(tmp_path)
     git_calls: list[str] = []
 
     def fake_git(wpt_dir: Path) -> str:
@@ -322,8 +343,7 @@ def test_run_gap_audit_records_black_box_metadata(
         pin=PIN,
         canary=CANARY,
         web_features_commit=WEB_FEATURES_PIN,
-        provider="gemini",
-        model="gemini-2.5",
+        config=config,
     )
 
     assert len(git_calls) == 2
@@ -334,7 +354,7 @@ def test_run_gap_audit_records_black_box_metadata(
         "canary": CANARY,
         "wpt_pin": PIN,
         "provider": "gemini",
-        "model": "gemini-2.5",
+        "model": "gemini-reasoning",
     }
     command = run_mock.call_args.args[0]
     assert command == gap_runner.gap_cli_args(
@@ -342,7 +362,7 @@ def test_run_gap_audit_records_black_box_metadata(
         WEB_FEATURES_PIN,
         rep_dir,
         tmp_path / "wpt",
-        provider="gemini",
+        config=config,
     )
     assert "--resume-from" not in command
     assert "--model" not in command
@@ -513,11 +533,51 @@ def test_run_gap_audit_rejects_non_empty_repeat_dir(
     assert "not empty" in error["error"]
 
 
+def test_resolve_run_config_model_provider_uses_coverage_audit_category(
+    tmp_path: Path,
+) -> None:
+    config = _write_model_config(tmp_path)
+
+    assert gap_runner.resolve_run_config_model_provider(config, None) == (
+        "gemini-reasoning",
+        "gemini",
+    )
+
+
+def test_resolve_run_config_model_provider_honors_provider_override(
+    tmp_path: Path,
+) -> None:
+    config = _write_model_config(tmp_path)
+
+    assert gap_runner.resolve_run_config_model_provider(config, "openai") == (
+        "openai-reasoning",
+        "openai",
+    )
+
+
+def test_resolve_run_config_model_provider_follows_phase_mapping(
+    tmp_path: Path,
+) -> None:
+    config = _write_model_config(tmp_path)
+    config.write_text(
+        config.read_text(encoding="utf-8").replace(
+            "coverage_audit: reasoning", "coverage_audit: lightweight"
+        ),
+        encoding="utf-8",
+    )
+
+    assert gap_runner.resolve_run_config_model_provider(config, None) == (
+        "gemini-light",
+        "gemini",
+    )
+
+
 def test_main_runs_black_box_and_writes_reports(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     manifest = _write_manifest(tmp_path)
     out = tmp_path / "out"
+    config = _write_model_config(tmp_path)
     commands: list[list[str]] = []
 
     def fake_run(
@@ -553,10 +613,8 @@ def test_main_runs_black_box_and_writes_reports(
             "1",
             "--jobs",
             "1",
-            "--provider",
-            "test-provider",
-            "--model",
-            "test-model",
+            "--config",
+            str(config),
         )
     )
 
@@ -575,11 +633,12 @@ def test_main_runs_black_box_and_writes_reports(
         commands[0][commands[0].index("--web-features-ref") + 1]
         == WEB_FEATURES_PIN
     )
+    assert commands[0][commands[0].index("--config") + 1] == str(config)
 
     score = _load_json(out / "score.json")
     assert score["mechanical_failures"] == 0
-    assert score["model"] == "test-model"
-    assert score["provider"] == "test-provider"
+    assert score["model"] == "gemini-reasoning"
+    assert score["provider"] == "gemini"
 
     meta = _load_json(out / "runs" / "corpus-example" / "rep-0" / "meta.json")
     assert meta == {
@@ -587,8 +646,8 @@ def test_main_runs_black_box_and_writes_reports(
         "feature": CORPUS_FEATURE,
         "canary": CANARY,
         "wpt_pin": PIN,
-        "provider": "test-provider",
-        "model": "test-model",
+        "provider": "gemini",
+        "model": "gemini-reasoning",
     }
     assert (out / "report.json").exists()
     assert (out / "report.md").exists()

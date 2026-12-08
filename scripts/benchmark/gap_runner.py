@@ -61,6 +61,11 @@ from benchmark.gap_scoring import (  # noqa: E402
     resolve_run_model_provider,
     summarize_flip_rates,
 )
+from wptgen.config import (  # noqa: E402
+    DEFAULT_CONFIG_PATH,
+    load_config,
+)
+from wptgen.models import WorkflowPhase  # noqa: E402
 from wptgen.phases.report_render import RequirementAudit  # noqa: E402
 
 MAX_RETRIES = 3
@@ -169,6 +174,31 @@ def _prepare_repeat_dir(rep_dir: Path) -> None:
     rep_dir.mkdir(parents=True)
 
 
+def resolve_run_config_model_provider(
+    config: Path | None,
+    provider: str | None,
+) -> tuple[str, str]:
+    """Resolve the provider and coverage-audit model wpt-gen will use.
+
+    Mirrors ``wpt-gen``'s own loading: ``--config`` when given, otherwise the
+    default config path, then provider/category/phase precedence through
+    ``Config.get_model_for_phase``. The API key is not required here because
+    this only records run metadata.
+    """
+    loaded = load_config(
+        config_path=(
+            str(config) if config is not None else DEFAULT_CONFIG_PATH
+        ),
+        provider_override=provider,
+        require_api_key=False,
+    )
+    model = (
+        loaded.get_model_for_phase(WorkflowPhase.COVERAGE_AUDIT)
+        or loaded.default_model
+    )
+    return model, loaded.provider
+
+
 def run_gap_audit(
     entry: GapEntry,
     rep_dir: Path,
@@ -179,13 +209,15 @@ def run_gap_audit(
     web_features_commit: str,
     config: Path | None = None,
     provider: str | None = None,
-    model: str | None = None,
 ) -> None:
     """Run one black-box coverage audit in a fresh state directory."""
     try:
         git_before = _git_status(wpt_dir)
         _prepare_repeat_dir(rep_dir)
         assert_no_generation(rep_dir)
+        model, resolved_provider = resolve_run_config_model_provider(
+            config, provider
+        )
 
         cmd = gap_cli_args(
             entry,
@@ -234,8 +266,8 @@ def run_gap_audit(
                     "feature": entry.id,
                     "canary": canary,
                     "wpt_pin": pin,
-                    "provider": provider or "",
-                    "model": model or "",
+                    "provider": resolved_provider,
+                    "model": model,
                 },
                 indent=2,
             )
@@ -244,7 +276,12 @@ def run_gap_audit(
         )
         if _git_status(wpt_dir) != git_before:
             _record_error(rep_dir, "WPT checkout changed during coverage audit")
-    except (GapHarnessError, subprocess.SubprocessError, OSError) as exc:
+    except (
+        GapHarnessError,
+        subprocess.SubprocessError,
+        OSError,
+        ValueError,
+    ) as exc:
         _record_error(rep_dir, str(exc))
 
 
@@ -432,12 +469,10 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--provider",
         default=None,
-        help="Provider recorded in run metadata and passed to wpt-gen.",
-    )
-    parser.add_argument(
-        "--model",
-        default=None,
-        help="Model recorded in run metadata; never passed to wpt-gen.",
+        help=(
+            "Provider override passed to wpt-gen; the resolved provider is "
+            "recorded in run metadata."
+        ),
     )
     return parser
 
@@ -483,7 +518,6 @@ def main(argv: Sequence[str] | None = None) -> int:
                     web_features_commit=web_features_commit,
                     config=args.config,
                     provider=args.provider,
-                    model=args.model,
                 )
                 for entry, _, rep_dir in tasks
             ]

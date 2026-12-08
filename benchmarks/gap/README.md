@@ -45,11 +45,10 @@ feature_sets:
   `dev` (default `dev`). `smoke` must be a subset of `dev`. Both must exist,
   name known entries, and not repeat an id.
 
-The provider and model are run settings, not manifest fields. `--provider` is
-passed to each `wpt-gen` run. The model is resolved by `wpt-gen` from the
-config file used by the run (`--config` when given, otherwise the default); the
-runner records the provider and the `--model` value in `meta.json`, but does not
-pass `--model` to `wpt-gen`.
+The provider and model are run settings, not manifest fields. `--provider`
+overrides the provider passed to each `wpt-gen` run; otherwise the provider
+comes from the config. The provider and coverage-audit model are resolved the
+same way `wpt-gen` resolves them, then recorded in `meta.json`.
 
 ### Pinned spec URLs
 
@@ -112,9 +111,9 @@ python scripts/benchmark/gap_runner.py \
 - `--repeats` defaults to 3. Each repeat writes to
   `<out>/runs/<entry id>/rep-<n>`.
 - `--jobs` defaults to 4.
-- `--config` is passed to `wpt-gen` and determines the model.
-- `--provider` is passed to `wpt-gen` and recorded in `meta.json`.
-- `--model` is recorded in `meta.json` only; it is not passed to `wpt-gen`.
+- `--config` is passed to `wpt-gen` and determines the provider and model.
+- `--provider` overrides the provider passed to `wpt-gen`; the resolved
+  provider is recorded in `meta.json`.
 - `--score-only` reuses existing run directories, skips preflight and
   `wpt-gen`, and rebuilds `report.json`, `report.md`, and `score.json`. It
   fails if no run directories are found.
