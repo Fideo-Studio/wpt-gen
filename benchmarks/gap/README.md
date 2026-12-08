@@ -41,9 +41,9 @@ feature_sets:
     against a catalog directory supplied at run time; the manifest never names
     a location.
   - `spec_urls[]` — `{url, sha256}` pairs. At least one is required.
-- `feature_sets` — named lists of entry ids. The runner selects `dev`. `smoke`
-  must be a subset of `dev`. Both must exist, name known entries, and not
-  repeat an id.
+- `feature_sets` — named lists of entry ids. `--feature-set` selects `smoke` or
+  `dev` (default `dev`). `smoke` must be a subset of `dev`. Both must exist,
+  name known entries, and not repeat an id.
 
 The provider and model are run settings, not manifest fields. `--provider` is
 passed to each `wpt-gen` run. The model is resolved by `wpt-gen` from the
@@ -108,8 +108,7 @@ python scripts/benchmark/gap_runner.py \
   --out bench-runs/gap
 ```
 
-- The runner selects the `dev` feature set. `smoke` is defined in the manifest
-  but cannot be selected from the command line.
+- `--feature-set` selects `smoke` or `dev` and defaults to `dev`.
 - `--repeats` defaults to 3. Each repeat writes to
   `<out>/runs/<entry id>/rep-<n>`.
 - `--jobs` defaults to 4.

@@ -456,6 +456,12 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--manifest", type=Path, required=True)
     parser.add_argument("--wpt-dir", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument(
+        "--feature-set",
+        choices=("smoke", "dev"),
+        default="dev",
+        help="Named feature set from the manifest to run.",
+    )
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--jobs", type=int, default=4)
     parser.add_argument("--score-only", action="store_true")
@@ -489,7 +495,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     manifest = load_gap_manifest(args.manifest)
     pin = manifest.wpt_upstream_commit
     canary = manifest.canary
-    selected = select_gap_entries(manifest, "dev")
+    selected = select_gap_entries(manifest, args.feature_set)
     repeats = args.repeats
     if args.score_only:
         selected, repeats = discover_gap_runs(args.out, selected)

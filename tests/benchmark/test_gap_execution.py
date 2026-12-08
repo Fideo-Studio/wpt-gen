@@ -82,6 +82,31 @@ def _write_manifest(tmp_path: Path) -> Path:
     return manifest
 
 
+def _write_split_manifest(tmp_path: Path) -> Path:
+    manifest = tmp_path / "split-manifest.yaml"
+    manifest.write_text(
+        f"wpt_upstream_commit: {PIN}\n"
+        f"web_features_commit: {WEB_FEATURES_PIN}\n"
+        f"canary: {CANARY}\n"
+        "entries:\n"
+        "  - id: smoke-example\n"
+        "    catalog: smoke-example.yaml\n"
+        "    spec_urls:\n"
+        "      - url: https://example.test/smoke#section\n"
+        "        sha256: <sha256>\n"
+        "  - id: dev-example\n"
+        "    catalog: dev-example.yaml\n"
+        "    spec_urls:\n"
+        "      - url: https://example.test/dev#section\n"
+        "        sha256: <sha256>\n"
+        "feature_sets:\n"
+        "  smoke: [smoke-example]\n"
+        "  dev: [smoke-example, dev-example]\n",
+        encoding="utf-8",
+    )
+    return manifest
+
+
 def _audit_xml(statuses: dict[str, str], variant: str) -> str:
     rows = []
     suggestions = []
@@ -508,6 +533,60 @@ def test_main_runs_black_box_and_writes_reports(
     }
     assert (out / "report.json").exists()
     assert (out / "report.md").exists()
+
+
+def test_main_defaults_to_dev_feature_set(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    manifest = _write_split_manifest(tmp_path)
+    out = tmp_path / "out"
+    selected: list[list[str]] = []
+
+    def record_preflight(
+        _manifest: object, entries: list[GapEntry], _wpt_dir: Path
+    ) -> None:
+        selected.append([entry.id for entry in entries])
+
+    def fake_audit(
+        entry: GapEntry, rep_dir: Path, _wpt_dir: Path, **_kwargs: Any
+    ) -> None:
+        _write_repeat(rep_dir, entry.id, {"R1": "UNCOVERED"})
+
+    monkeypatch.setattr(gap_runner, "run_gap_preflight", record_preflight)
+    monkeypatch.setattr(gap_runner, "run_gap_audit", fake_audit)
+
+    code = gap_runner.main(_argv(manifest, out, "--repeats", "1"))
+
+    assert code == 0
+    assert selected == [["smoke-example", "dev-example"]]
+
+
+def test_main_selects_smoke_feature_set(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    manifest = _write_split_manifest(tmp_path)
+    out = tmp_path / "out"
+    selected: list[list[str]] = []
+
+    def record_preflight(
+        _manifest: object, entries: list[GapEntry], _wpt_dir: Path
+    ) -> None:
+        selected.append([entry.id for entry in entries])
+
+    def fake_audit(
+        entry: GapEntry, rep_dir: Path, _wpt_dir: Path, **_kwargs: Any
+    ) -> None:
+        _write_repeat(rep_dir, entry.id, {"R1": "UNCOVERED"})
+
+    monkeypatch.setattr(gap_runner, "run_gap_preflight", record_preflight)
+    monkeypatch.setattr(gap_runner, "run_gap_audit", fake_audit)
+
+    code = gap_runner.main(
+        _argv(manifest, out, "--repeats", "1", "--feature-set", "smoke")
+    )
+
+    assert code == 0
+    assert selected == [["smoke-example"]]
 
 
 def test_main_rejects_stale_repeat_dir(
