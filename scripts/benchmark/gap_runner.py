@@ -70,6 +70,7 @@ from wptgen.phases.report_render import RequirementAudit  # noqa: E402
 
 MAX_RETRIES = 3
 BASE_BACKOFF_SECONDS = 5.0
+# One full suggestions-only run per dev pilot feature
 AUDIT_TIMEOUT_SECONDS = 600
 
 

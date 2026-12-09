@@ -357,6 +357,9 @@ def test_run_gap_audit_records_black_box_metadata(
         "model": "gemini-reasoning",
     }
     command = run_mock.call_args.args[0]
+    assert run_mock.call_args.kwargs["timeout"] == (
+        gap_runner.AUDIT_TIMEOUT_SECONDS
+    )
     assert command == gap_runner.gap_cli_args(
         entry,
         WEB_FEATURES_PIN,
