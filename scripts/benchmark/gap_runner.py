@@ -94,7 +94,11 @@ def gap_cli_args(
     config: Path | None = None,
     provider: str | None = None,
 ) -> list[str]:
-    """Build the black-box coverage-audit command for one repeat."""
+    """Build the black-box coverage-audit command for one repeat.
+
+    The entry's pinned spec URLs and the pinned web-features commit are what
+    wpt-gen reads, so every repeat sees the inputs preflight checked.
+    """
     cmd = [
         "wpt-gen",
         "generate",
