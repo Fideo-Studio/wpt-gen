@@ -122,7 +122,6 @@ def test_load_config_spec_urls(monkeypatch: pytest.MonkeyPatch) -> None:
 
     assert config.spec_urls == spec_urls
 
-
     def test_load_config_web_features_ref_default(
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
@@ -132,7 +131,6 @@ def test_load_config_spec_urls(monkeypatch: pytest.MonkeyPatch) -> None:
         config = load_config(config_path="non_existent_dummy.yaml")
 
         assert config.web_features_ref == "main"
-
 
     def test_load_config_web_features_ref_from_yaml(
         monkeypatch: pytest.MonkeyPatch, tmp_path: Path
@@ -145,7 +143,6 @@ def test_load_config_spec_urls(monkeypatch: pytest.MonkeyPatch) -> None:
         config = load_config(config_path=str(config_file))
 
         assert config.web_features_ref == "abc123"
-
 
     def test_load_config_web_features_ref_override_wins(
         monkeypatch: pytest.MonkeyPatch, tmp_path: Path
@@ -160,7 +157,6 @@ def test_load_config_spec_urls(monkeypatch: pytest.MonkeyPatch) -> None:
         )
 
         assert config.web_features_ref == "def456"
-
 
     @pytest.mark.parametrize("blank", ["", "   "])
     def test_load_config_web_features_ref_blank_falls_back_to_main(
