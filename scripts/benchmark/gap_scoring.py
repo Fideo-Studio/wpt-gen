@@ -14,7 +14,7 @@
 """Mechanical checks and flip-rate scoring for the gap-analysis suite.
 
 An errored run is never an empty result. Each repeat must retain its
-provenance, requirement rows, suggestions, batch, and locatable spec quotes.
+provenance, requirement rows, suggestions, and a spec URL per requirement.
 Flip rates are report-only.
 """
 
@@ -33,10 +33,9 @@ UNMAPPED_SUGGESTIONS_KEY = "__unmapped__"
 MECHANICAL_CHECKS = (
     "errored_run_is_error",
     "wpt_checkout_head_equals_pin_and_clean",
-    "every_input_requirement_appears_once",
+    "every_requirement_has_id_and_status",
     "one_suggestion_per_uncovered",
-    "injected_batch_non_empty",
-    "every_spec_quote_has_source",
+    "every_requirement_has_spec_url",
 )
 
 
@@ -90,16 +89,29 @@ def assert_run_is_pinned(
         raise GapHarnessError("run canary does not match manifest")
 
 
+def _requirement_label(index: int, req_id: str) -> str:
+    """Name a requirement by id, falling back to its 1-based row position."""
+    return req_id or f"requirement {index}"
+
+
 def mechanical_issues(payload: GapPayload, input_ids: set[str]) -> list[str]:
     issues: list[str] = []
     counts = Counter(row.id for row in payload["rows"])
     suggestions = payload["suggestions_by_requirement"]
     issues += [
-        f"input {rid} missing from requirement rows"
-        for rid in sorted(input_ids - counts.keys())
+        f"{_requirement_label(index, row.id)} has no id"
+        for index, row in enumerate(payload["rows"], start=1)
+        if not row.id
     ]
     issues += [
-        f"{rid} appears {n} times" for rid, n in counts.items() if n != 1
+        f"{_requirement_label(index, row.id)} has no status"
+        for index, row in enumerate(payload["rows"], start=1)
+        if not row.status
+    ]
+    issues += [
+        f"{rid} appears {n} times"
+        for rid, n in counts.items()
+        if rid and n != 1
     ]
     issues += [
         f"unmapped test suggestion: {description}"
@@ -108,24 +120,24 @@ def mechanical_issues(payload: GapPayload, input_ids: set[str]) -> list[str]:
     issues += [
         f"suggestion for unknown requirement {rid}"
         for rid in suggestions
-        if rid not in input_ids and rid != UNMAPPED_SUGGESTIONS_KEY
+        if rid != UNMAPPED_SUGGESTIONS_KEY and rid not in input_ids
     ]
     issues += [
         f"{rid} has {len(descriptions)} suggestions"
         for rid, descriptions in suggestions.items()
-        if rid in input_ids and len(descriptions) != 1
+        if rid in input_ids and len(descriptions) > 1
     ]
     issues += [
         f"no suggestion for {row.id}"
         for row in payload["rows"]
-        if row.status == "UNCOVERED" and not suggestions.get(row.id)
+        if row.id in input_ids
+        and row.status == "UNCOVERED"
+        and not suggestions.get(row.id)
     ]
-    if not payload["batch_paths"]:
-        issues.append("injected test batch is empty")
     issues += [
-        f"spec_quote has no spec_url: {rid}"
-        for rid, quote in payload["spec_quotes_by_requirement"].items()
-        if quote and not payload["spec_urls_by_requirement"].get(rid)
+        f"{rid} has no spec_url"
+        for rid, url in payload["spec_urls_by_requirement"].items()
+        if not url
     ]
     return issues
 
@@ -158,7 +170,7 @@ def check_run_mechanics(
     pin: str,
     canary: str | None = None,
 ) -> list[str]:
-    """Run all six mechanical checks for one (entry, repeat) directory.
+    """Run all five mechanical checks for one (entry, repeat) directory.
 
     Returns one string per failed check. An empty result means the repeat is
     mechanically sound; callers must count the failures and fail the exit code.

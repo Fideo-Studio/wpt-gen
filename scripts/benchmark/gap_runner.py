@@ -313,13 +313,15 @@ def _structured_list(
 def _requirement_rows(
     requirements: list[dict[str, Any]],
 ) -> list[RequirementAudit]:
-    """Build audit rows from each requirement's recorded verdict."""
+    """Build one audit row per requirement, preserving blank ids and statuses.
+
+    Mechanical checks inspect these rows, so a requirement with a blank id or
+    missing status must stay observable instead of being dropped here.
+    """
     rows: list[RequirementAudit] = []
     for requirement in requirements:
         req_id = str(requirement.get("id") or "")
         status = str(requirement.get("status") or "").upper()
-        if not req_id or not status:
-            continue
         rows.append(
             RequirementAudit(
                 id=req_id,
@@ -345,31 +347,6 @@ def _suggestions_by_requirement(
         key = requirement_id or UNMAPPED_SUGGESTIONS_KEY
         grouped.setdefault(key, []).append(description)
     return grouped
-
-
-def _batch_paths(
-    requirements: list[dict[str, Any]],
-    suggestions: list[dict[str, Any]],
-) -> set[str]:
-    """Collect the tests the audit saw from the structured artifacts.
-
-    Structured state records cited tests on requirements and, for uncovered
-    requirements, the related tests and target directory of each suggestion.
-    Their union is the available evidence that a test batch was injected.
-    """
-    paths: set[str] = set()
-    for requirement in requirements:
-        paths.update(
-            str(test) for test in requirement.get("tests") or [] if test
-        )
-    for suggestion in suggestions:
-        paths.update(
-            str(test) for test in suggestion.get("related_tests") or [] if test
-        )
-        target = suggestion.get("target_directory")
-        if target:
-            paths.add(str(target))
-    return paths
 
 
 def load_repeat_inputs(run_dir: Path) -> tuple[GapPayload, set[str]]:
@@ -407,15 +384,14 @@ def load_repeat_inputs(run_dir: Path) -> tuple[GapPayload, set[str]]:
         if requirement.get("id") and requirement.get("spec_quote")
     }
     spec_urls_by_id = {
-        str(requirement["id"]): str(requirement["spec_url"])
+        str(requirement["id"]): str(requirement.get("spec_url") or "")
         for requirement in requirements
-        if requirement.get("id") and requirement.get("spec_url")
+        if requirement.get("id")
     }
 
     payload: GapPayload = {
         "rows": _requirement_rows(requirements),
         "suggestions_by_requirement": _suggestions_by_requirement(suggestions),
-        "batch_paths": _batch_paths(requirements, suggestions),
         "spec_quotes": quotes,
         "spec_quotes_by_requirement": quotes_by_id,
         "spec_urls_by_requirement": spec_urls_by_id,

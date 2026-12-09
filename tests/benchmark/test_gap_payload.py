@@ -39,7 +39,6 @@ def _payload() -> GapPayload:
             ),
         ],
         "suggestions_by_requirement": {"R1": ["add a test"]},
-        "batch_paths": {"test.html"},
         "spec_quotes": ["quoted spec text"],
         "spec_quotes_by_requirement": {"R1": "quoted spec text"},
         "spec_urls_by_requirement": {"R1": "https://example.test/spec#c"},
@@ -52,7 +51,6 @@ def test_gap_payload_is_a_typed_dict_with_the_shared_keys() -> None:
     assert set(GapPayload.__annotations__) == {
         "rows",
         "suggestions_by_requirement",
-        "batch_paths",
         "spec_quotes",
         "spec_quotes_by_requirement",
         "spec_urls_by_requirement",

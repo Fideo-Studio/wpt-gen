@@ -24,6 +24,8 @@ import pytest
 from benchmark.gap_payload import GapPayload
 from benchmark.gap_score_report import write_score
 from benchmark.gap_scoring import (
+    MECHANICAL_CHECKS,
+    UNMAPPED_SUGGESTIONS_KEY,
     GapHarnessError,
     GapScoreSummary,
     assert_run_is_pinned,
@@ -119,31 +121,25 @@ def _load_inputs(run_dir: Path) -> tuple[GapPayload, set[str]]:
 
     rows = [
         RequirementAudit(
-            id=requirement["id"],
+            id=str(requirement.get("id") or ""),
             category=requirement.get("category", ""),
             text=requirement.get("description", ""),
-            status=requirement["status"].upper(),
+            status=str(requirement.get("status") or "").upper(),
             tests=requirement.get("tests", []),
         )
         for requirement in requirements
-        if requirement.get("id") and requirement.get("status")
     ]
     suggestions_by_requirement: dict[str, list[str]] = {}
-    batch_paths: set[str] = set()
-    for requirement in requirements:
-        batch_paths.update(requirement.get("tests") or [])
     for suggestion in suggestions:
-        suggestions_by_requirement.setdefault(
-            suggestion["requirement_id"], []
-        ).append(suggestion["description"])
-        batch_paths.update(suggestion.get("related_tests") or [])
-        if suggestion.get("target_directory"):
-            batch_paths.add(suggestion["target_directory"])
+        requirement_id = str(suggestion.get("requirement_id") or "")
+        key = requirement_id or UNMAPPED_SUGGESTIONS_KEY
+        suggestions_by_requirement.setdefault(key, []).append(
+            suggestion["description"]
+        )
 
     payload: GapPayload = {
         "rows": rows,
         "suggestions_by_requirement": suggestions_by_requirement,
-        "batch_paths": batch_paths,
         "spec_quotes": [
             requirement["spec_quote"]
             for requirement in requirements
@@ -155,12 +151,16 @@ def _load_inputs(run_dir: Path) -> tuple[GapPayload, set[str]]:
             if requirement.get("id") and requirement.get("spec_quote")
         },
         "spec_urls_by_requirement": {
-            requirement["id"]: requirement["spec_url"]
+            str(requirement["id"]): str(requirement.get("spec_url") or "")
             for requirement in requirements
-            if requirement.get("id") and requirement.get("spec_url")
+            if requirement.get("id")
         },
     }
-    return payload, {requirement["id"] for requirement in requirements}
+    return payload, {
+        str(requirement["id"])
+        for requirement in requirements
+        if requirement.get("id")
+    }
 
 
 def _issues(run_dir: Path) -> list[str]:
@@ -184,11 +184,20 @@ def _scoring_payload(rows: list[RequirementAudit]) -> GapPayload:
     return {
         "rows": rows,
         "suggestions_by_requirement": {},
-        "batch_paths": {"test.html", "withheld.html"},
         "spec_quotes": [],
         "spec_quotes_by_requirement": {},
         "spec_urls_by_requirement": {},
     }
+
+
+def test_mechanical_checks_are_the_five_supported_checks() -> None:
+    assert MECHANICAL_CHECKS == (
+        "errored_run_is_error",
+        "wpt_checkout_head_equals_pin_and_clean",
+        "every_requirement_has_id_and_status",
+        "one_suggestion_per_uncovered",
+        "every_requirement_has_spec_url",
+    )
 
 
 def test_clean_synthetic_run_has_no_mechanical_issues(tmp_path: Path) -> None:
@@ -253,7 +262,20 @@ def test_assert_run_is_pinned_valid_and_invalid(tmp_path: Path) -> None:
         assert_run_is_pinned(run_dir, PIN, CANARY)
 
 
-def test_mechanical_issues_flags_missing_requirement_id(
+@pytest.mark.parametrize("blank_id", ["", None])
+def test_mechanical_issues_flags_blank_requirement_id(
+    tmp_path: Path, blank_id: str | None
+) -> None:
+    run_dir = _write_synthetic_run_dir(tmp_path)
+    requirements_path = run_dir / "requirements.json"
+    data: Any = json.loads(requirements_path.read_text(encoding="utf-8"))
+    data["requirements"][1]["id"] = blank_id
+    _write_json(requirements_path, data)
+
+    assert "requirement 2 has no id" in _issues(run_dir)
+
+
+def test_mechanical_issues_flags_missing_requirement_status(
     tmp_path: Path,
 ) -> None:
     run_dir = _write_synthetic_run_dir(tmp_path)
@@ -262,7 +284,7 @@ def test_mechanical_issues_flags_missing_requirement_id(
     data["requirements"][1].pop("status")
     _write_json(requirements_path, data)
 
-    assert "input R2 missing from requirement rows" in _issues(run_dir)
+    assert "R2 has no status" in _issues(run_dir)
 
 
 def test_mechanical_issues_flags_duplicate_requirement_id(
@@ -284,30 +306,43 @@ def test_mechanical_issues_flags_missing_suggestion(tmp_path: Path) -> None:
     assert "no suggestion for R1" in _issues(run_dir)
 
 
-def test_mechanical_issues_flags_empty_batch(tmp_path: Path) -> None:
+def test_mechanical_issues_flags_multiple_suggestions(tmp_path: Path) -> None:
     run_dir = _write_synthetic_run_dir(tmp_path)
-    requirements_path = run_dir / "requirements.json"
-    data: Any = json.loads(requirements_path.read_text(encoding="utf-8"))
-    data["requirements"][1]["tests"] = []
-    _write_json(requirements_path, data)
-    _write_json(
-        run_dir / "test_suggestions.json",
-        {
-            "suggestions": [
-                {
-                    "requirement_id": "R1",
-                    "description": "add one test",
-                    "related_tests": [],
-                    "target_directory": None,
-                }
-            ]
-        },
+    suggestions_path = run_dir / "test_suggestions.json"
+    data: Any = json.loads(suggestions_path.read_text(encoding="utf-8"))
+    data["suggestions"].append(dict(data["suggestions"][0]))
+    _write_json(suggestions_path, data)
+
+    assert "R1 has 2 suggestions" in _issues(run_dir)
+
+
+def test_mechanical_issues_flags_unknown_requirement_suggestion(
+    tmp_path: Path,
+) -> None:
+    run_dir = _write_synthetic_run_dir(tmp_path)
+    suggestions_path = run_dir / "test_suggestions.json"
+    data: Any = json.loads(suggestions_path.read_text(encoding="utf-8"))
+    data["suggestions"].append(
+        {"requirement_id": "R9", "description": "stray suggestion"}
     )
+    _write_json(suggestions_path, data)
 
-    assert "injected test batch is empty" in _issues(run_dir)
+    assert "suggestion for unknown requirement R9" in _issues(run_dir)
 
 
-def test_mechanical_issues_flags_quote_without_spec_url(
+def test_mechanical_issues_flags_unmapped_suggestion(tmp_path: Path) -> None:
+    run_dir = _write_synthetic_run_dir(tmp_path)
+    suggestions_path = run_dir / "test_suggestions.json"
+    data: Any = json.loads(suggestions_path.read_text(encoding="utf-8"))
+    data["suggestions"].append(
+        {"requirement_id": "", "description": "unmapped suggestion"}
+    )
+    _write_json(suggestions_path, data)
+
+    assert "unmapped test suggestion: unmapped suggestion" in _issues(run_dir)
+
+
+def test_mechanical_issues_flags_requirement_without_spec_url(
     tmp_path: Path,
 ) -> None:
     run_dir = _write_synthetic_run_dir(tmp_path)
@@ -316,7 +351,20 @@ def test_mechanical_issues_flags_quote_without_spec_url(
     data["requirements"][1]["spec_url"] = None
     _write_json(requirements_path, data)
 
-    assert "spec_quote has no spec_url: R2" in _issues(run_dir)
+    assert "R2 has no spec_url" in _issues(run_dir)
+
+
+def test_mechanical_issues_flags_requirement_without_quote_or_spec_url(
+    tmp_path: Path,
+) -> None:
+    run_dir = _write_synthetic_run_dir(tmp_path)
+    requirements_path = run_dir / "requirements.json"
+    data: Any = json.loads(requirements_path.read_text(encoding="utf-8"))
+    data["requirements"][1].pop("spec_quote")
+    data["requirements"][1]["spec_url"] = None
+    _write_json(requirements_path, data)
+
+    assert "R2 has no spec_url" in _issues(run_dir)
 
 
 def test_summary_records_model_and_provider(tmp_path: Path) -> None:

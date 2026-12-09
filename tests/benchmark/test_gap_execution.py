@@ -875,7 +875,7 @@ def test_score_only_writes_reports_and_does_not_gate_flip_rate(
     assert report["flip_rates"]["report_only"] is True
     assert report["flip_rates"]["by_entry"]["corpus-example"] == 0.5
     assert "by_kind" not in report["flip_rates"]
-    assert len(report["mechanical_checks"]) == 6
+    assert len(report["mechanical_checks"]) == 5
     assert report["entries"][0]["flip_rate"] == 0.5
 
     report_md = (out / "report.md").read_text(encoding="utf-8")
@@ -906,6 +906,11 @@ def test_score_only_gates_mechanical_failures(tmp_path: Path) -> None:
     assert (out / "report.json").exists()
     score = _load_json(out / "score.json")
     assert score["mechanical_failures"] >= 1
+    # Flip rates stay report-only even when a mechanical check fails.
+    assert score["verdict_flip_rate"] == 0.0
+    report = _load_json(out / "report.json")
+    assert report["flip_rates"]["report_only"] is True
+    assert report["flip_rates"]["overall"] == 0.0
 
 
 def test_score_only_rejects_missing_run_dirs(tmp_path: Path) -> None:
