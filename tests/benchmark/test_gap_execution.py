@@ -18,6 +18,7 @@ import json
 import random
 import subprocess
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 from unittest.mock import Mock
@@ -536,6 +537,32 @@ def test_run_gap_audit_rejects_non_empty_repeat_dir(
     assert "not empty" in error["error"]
 
 
+def test_run_gap_audit_records_wpt_checkout_change(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    entry = _entry()
+    rep_dir = tmp_path / "rep-0"
+    statuses = iter(["", " M test.html\n"])
+    completed = subprocess.CompletedProcess(
+        args=[], returncode=0, stdout="", stderr=""
+    )
+    monkeypatch.setattr(gap_runner, "_git_status", lambda _: next(statuses))
+    monkeypatch.setattr(subprocess, "run", Mock(return_value=completed))
+
+    gap_runner.run_gap_audit(
+        entry,
+        rep_dir,
+        tmp_path / "wpt",
+        pin=PIN,
+        canary=CANARY,
+        web_features_commit=WEB_FEATURES_PIN,
+    )
+
+    error = _load_json(rep_dir / "error.json")
+    assert error["failed"] is True
+    assert "WPT checkout changed" in error["error"]
+
+
 def test_resolve_run_config_model_provider_uses_coverage_audit_category(
     tmp_path: Path,
 ) -> None:
@@ -751,6 +778,63 @@ def test_main_preflight_failure_prevents_run(
     assert not (out / "runs" / "corpus-example" / "rep-0").exists()
 
 
+def test_main_forwards_jobs_to_thread_pool(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    manifest = _write_manifest(tmp_path)
+    out = tmp_path / "out"
+    worker_counts: list[int] = []
+    real_pool = ThreadPoolExecutor
+
+    def record_pool(*args: Any, **kwargs: Any) -> Any:
+        worker_counts.append(kwargs["max_workers"])
+        return real_pool(*args, **kwargs)
+
+    def fake_audit(
+        entry: GapEntry, rep_dir: Path, _wpt_dir: Path, **_kwargs: Any
+    ) -> None:
+        _write_repeat(rep_dir, entry.id, {"R1": "UNCOVERED"})
+
+    monkeypatch.setattr("benchmark.gap_runner.ThreadPoolExecutor", record_pool)
+    monkeypatch.setattr(
+        gap_runner, "run_gap_preflight", lambda *args, **kwargs: None
+    )
+    monkeypatch.setattr(gap_runner, "run_gap_audit", fake_audit)
+
+    code = gap_runner.main(
+        _argv(manifest, out, "--repeats", "3", "--jobs", "2")
+    )
+
+    assert code == 0
+    assert worker_counts == [2]
+
+
+@pytest.mark.parametrize(
+    ("flag", "value", "message"),
+    [
+        ("--repeats", "0", "--repeats must be at least 1"),
+        ("--jobs", "0", "--jobs must be at least 1"),
+    ],
+)
+def test_main_rejects_non_positive_counts(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    flag: str,
+    value: str,
+    message: str,
+) -> None:
+    manifest = _write_manifest(tmp_path)
+    out = tmp_path / "out"
+    run_mock = Mock()
+    monkeypatch.setattr(subprocess, "run", run_mock)
+
+    with pytest.raises(GapHarnessError, match=message):
+        gap_runner.main(_argv(manifest, out, flag, value))
+
+    run_mock.assert_not_called()
+    assert not (out / "runs").exists()
+
+
 def test_check_run_mechanics_aggregates_failure_sources(tmp_path: Path) -> None:
     statuses = {"R1": "UNCOVERED", "R2": "COVERED"}
     run_dir = _write_repeat(tmp_path / "rep-0", CORPUS_FEATURE, statuses)
@@ -859,6 +943,8 @@ def test_score_only_writes_reports_and_does_not_gate_flip_rate(
         "run_gap_preflight",
         lambda *args, **kwargs: preflight_calls.append((args, kwargs)),
     )
+    run_mock = Mock()
+    monkeypatch.setattr(subprocess, "run", run_mock)
 
     code = gap_runner.main(
         _argv(manifest, out, "--repeats", "2", "--score-only")
@@ -866,6 +952,7 @@ def test_score_only_writes_reports_and_does_not_gate_flip_rate(
 
     assert code == 0
     assert preflight_calls == []
+    run_mock.assert_not_called()
     score = _load_json(out / "score.json")
     assert score["mechanical_failures"] == 0
     assert score["model"] == "test-model"
