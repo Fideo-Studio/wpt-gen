@@ -40,16 +40,30 @@ _SCRIPTS_DIR = str(Path(__file__).resolve().parent.parent)
 if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 
+from benchmark.gap_catalog import (  # noqa: E402
+    Catalog,
+    load_catalog,
+    validate_catalog_against_checkout,
+)
 from benchmark.gap_manifest import (  # noqa: E402
     GapEntry,
     GapManifestError,
     load_gap_manifest,
     select_gap_entries,
 )
+from benchmark.gap_matcher import (  # noqa: E402
+    CatalogScore,
+    aggregate_catalog_scores,
+    load_suggestions,
+    match_catalog,
+    score_catalog,
+    write_catalog_matches,
+)
 from benchmark.gap_payload import GapPayload  # noqa: E402
 from benchmark.gap_preflight import run_gap_preflight  # noqa: E402
 from benchmark.gap_score_report import (  # noqa: E402
     build_report_markdown,
+    catalog_section,
     write_score,
 )
 from benchmark.gap_scoring import (  # noqa: E402
@@ -61,6 +75,7 @@ from benchmark.gap_scoring import (  # noqa: E402
     resolve_run_model_provider,
     summarize_flip_rates,
 )
+from benchmark.manifest import ManifestError  # noqa: E402
 from wptgen.config import (  # noqa: E402
     DEFAULT_CONFIG_PATH,
     load_config,
@@ -438,6 +453,12 @@ def _build_parser() -> argparse.ArgumentParser:
         default="dev",
         help="Named feature set from the manifest to run.",
     )
+    parser.add_argument(
+        "--catalog-dir",
+        type=Path,
+        required=True,
+        help="Directory holding each selected entry's answer-key catalog.",
+    )
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--jobs", type=int, default=4)
     parser.add_argument("--score-only", action="store_true")
@@ -479,6 +500,29 @@ def main(argv: Sequence[str] | None = None) -> int:
     else:
         run_gap_preflight(manifest, selected, args.wpt_dir)
 
+    mechanical_failures = 0
+    catalogs: dict[str, Catalog] = {}
+    catalog_problems: dict[str, list[str]] = {}
+    for entry in selected:
+        try:
+            catalog = load_catalog(entry.catalog_path(args.catalog_dir))
+        except ManifestError as exc:
+            catalog_problems[entry.id] = [str(exc)]
+            mechanical_failures += 1
+            sys.stderr.write(
+                f"[warn] {entry.id}: catalog validation failed (1 problem)\n"
+            )
+            continue
+        problems = validate_catalog_against_checkout(catalog, args.wpt_dir, pin)
+        catalogs[entry.id] = catalog
+        catalog_problems[entry.id] = problems
+        if problems:
+            mechanical_failures += 1
+            sys.stderr.write(
+                f"[warn] {entry.id}: catalog validation failed "
+                f"({len(problems)} problem(s))\n"
+            )
+
     tasks = [
         (entry, rep, args.out / "runs" / entry.id / f"rep-{rep}")
         for entry in selected
@@ -507,7 +551,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     repeats_by_entry: dict[str, dict[str, GapPayload]] = {}
     frozen_ids_by_entry: dict[str, set[str]] = {}
-    mechanical_failures = 0
+    catalog_scores: dict[str, list[CatalogScore]] = {}
+    catalog_artifacts: dict[str, list[Path]] = {}
     for entry, rep, rep_dir in tasks:
         try:
             payload, input_ids = load_repeat_inputs(rep_dir)
@@ -520,6 +565,35 @@ def main(argv: Sequence[str] | None = None) -> int:
         mechanical_failures += len(
             check_run_mechanics(rep_dir, payload, input_ids, pin, canary)
         )
+
+        entry_catalog = catalogs.get(entry.id)
+        if entry_catalog is None:
+            continue
+        try:
+            suggestions = load_suggestions(rep_dir)
+            matches = match_catalog(entry_catalog, suggestions)
+            problems = catalog_problems.get(entry.id, [])
+            artifact = write_catalog_matches(
+                rep_dir, entry_catalog, matches, problems
+            )
+            catalog_artifacts.setdefault(entry.id, []).append(artifact)
+            catalog_scores.setdefault(entry.id, []).append(
+                score_catalog(entry_catalog, matches, problems)
+            )
+        except (GapHarnessError, OSError) as exc:
+            mechanical_failures += 1
+            sys.stderr.write(f"[warn] {entry.id} rep-{rep}: {exc}\n")
+
+    catalog_results: dict[str, CatalogScore] = {}
+    for entry in selected:
+        entry_catalog = catalogs.get(entry.id)
+        if entry_catalog is None:
+            continue
+        result = aggregate_catalog_scores(
+            entry_catalog, catalog_scores.get(entry.id, [])
+        )
+        result.validation_problems = list(catalog_problems.get(entry.id, []))
+        catalog_results[entry.id] = result
 
     model, provider = resolve_run_model_provider(
         [rep_dir for _, _, rep_dir in tasks]
@@ -542,6 +616,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             {
                 "id": entry.id,
                 "flip_rate": flip_report["by_entry"].get(entry.id),
+                "catalog": catalog_section(
+                    args.out,
+                    catalog_results.get(entry.id),
+                    catalog_problems.get(entry.id, []),
+                    catalog_artifacts.get(entry.id, []),
+                ),
             }
             for entry in selected
         ],

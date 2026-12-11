@@ -36,6 +36,7 @@ MECHANICAL_CHECKS = (
     "every_requirement_has_id_and_status",
     "one_suggestion_per_uncovered",
     "every_requirement_has_spec_url",
+    "catalog_matches_checkout",
 )
 
 

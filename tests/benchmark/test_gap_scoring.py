@@ -190,13 +190,14 @@ def _scoring_payload(rows: list[RequirementAudit]) -> GapPayload:
     }
 
 
-def test_mechanical_checks_are_the_five_supported_checks() -> None:
+def test_mechanical_checks_are_the_six_supported_checks() -> None:
     assert MECHANICAL_CHECKS == (
         "errored_run_is_error",
         "wpt_checkout_head_equals_pin_and_clean",
         "every_requirement_has_id_and_status",
         "one_suggestion_per_uncovered",
         "every_requirement_has_spec_url",
+        "catalog_matches_checkout",
     )
 
 
