@@ -18,6 +18,7 @@ import json
 import random
 import subprocess
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 from unittest.mock import Mock
@@ -96,7 +97,59 @@ def _write_manifest(tmp_path: Path) -> Path:
     return manifest
 
 
+def _write_split_manifest(tmp_path: Path) -> Path:
+    manifest = tmp_path / "split-manifest.yaml"
+    manifest.write_text(
+        f"wpt_upstream_commit: {PIN}\n"
+        f"web_features_commit: {WEB_FEATURES_PIN}\n"
+        f"canary: {CANARY}\n"
+        "entries:\n"
+        "  - id: smoke-example\n"
+        "    catalog: smoke-example.yaml\n"
+        "    spec_urls:\n"
+        "      - url: https://example.test/smoke#section\n"
+        "        sha256: <sha256>\n"
+        "  - id: dev-example\n"
+        "    catalog: dev-example.yaml\n"
+        "    spec_urls:\n"
+        "      - url: https://example.test/dev#section\n"
+        "        sha256: <sha256>\n"
+        "feature_sets:\n"
+        "  smoke: [smoke-example]\n"
+        "  dev: [smoke-example, dev-example]\n",
+        encoding="utf-8",
+    )
+    _write_catalog(
+        tmp_path / "catalogs",
+        [
+            {
+                "id": "smoke-gap",
+                "behavior": "The smoke gap behavior.",
+                "status": "gap",
+                "anchors": ["anchor-r1"],
+                "terms": {"all": ["text"]},
+            }
+        ],
+        feature="smoke-example",
+    )
+    _write_catalog(
+        tmp_path / "catalogs",
+        [
+            {
+                "id": "dev-gap",
+                "behavior": "The dev gap behavior.",
+                "status": "gap",
+                "anchors": ["anchor-r1"],
+                "terms": {"all": ["text"]},
+            }
+        ],
+        feature="dev-example",
+    )
+    return manifest
+
+
 def _audit_xml(statuses: dict[str, str], variant: str) -> str:
+    """Decoy audit text: the structured files must be read instead."""
     rows = []
     suggestions = []
     for index, (req_id, status) in enumerate(statuses.items(), start=1):
@@ -185,26 +238,26 @@ def _write_repeat(
     anchors_by_requirement: dict[str, list[str]] | None = None,
 ) -> Path:
     run_dir.mkdir(parents=True, exist_ok=True)
+    requirements = []
+    for index, (req_id, status) in enumerate(statuses.items(), start=1):
+        covered = status == "COVERED"
+        requirements.append(
+            {
+                "id": req_id,
+                "category": "C",
+                "description": f"{variant} text for {req_id}",
+                "spec_quote": f"quote {index}",
+                "spec_url": "https://example.test/spec#section",
+                "anchors": ["section"],
+                "status": status.lower(),
+                "tests": ["test.html"] if covered else [],
+            }
+        )
     _write_json(
         run_dir / "requirements.json",
-        [
-            {"id": req_id, "spec_quote": f"quote {index}"}
-            for index, req_id in enumerate(statuses, start=1)
-        ],
-    )
-    _write_json(
-        run_dir / f"resume_{feature}.json",
         {
-            "spec_contents": {
-                "https://example.test/spec": "\n".join(
-                    f"quote {index}" for index in range(1, len(statuses) + 1)
-                ),
-            },
-            "wpt_context": {
-                "test_contents": {"test.html": "test body"},
-                "test_to_deps": {},
-                "dependency_contents": {},
-            },
+            "requirements_xml": "<requirements/>",
+            "requirements": requirements,
         },
     )
     _write_json(
@@ -266,6 +319,26 @@ def _load_json(path: Path) -> Any:
     return result
 
 
+def _write_model_config(tmp_path: Path) -> Path:
+    config = tmp_path / "wpt-gen.yml"
+    config.write_text(
+        "default_provider: gemini\n"
+        "providers:\n"
+        "  gemini:\n"
+        "    categories:\n"
+        "      reasoning: gemini-reasoning\n"
+        "      lightweight: gemini-light\n"
+        "  openai:\n"
+        "    categories:\n"
+        "      reasoning: openai-reasoning\n"
+        "      lightweight: openai-light\n"
+        "phase_model_mapping:\n"
+        "  coverage_audit: reasoning\n",
+        encoding="utf-8",
+    )
+    return config
+
+
 def test_assert_no_generation_rejects_generated_artifacts(
     tmp_path: Path,
 ) -> None:
@@ -281,32 +354,51 @@ def test_assert_no_generation_rejects_generated_artifacts(
         gap_runner.assert_no_generation(tmp_path)
 
 
-def test_gap_cli_args_never_enables_generation() -> None:
+def test_gap_cli_args_pins_inputs_and_never_enables_generation() -> None:
+    entry = GapEntry(
+        id=CORPUS_FEATURE,
+        catalog=f"{CORPUS_FEATURE}.yaml",
+        spec_urls=[
+            PinnedSpecUrl(
+                url="https://example.test/spec#section",
+                sha256="<sha256>",
+            ),
+            PinnedSpecUrl(
+                url="https://example.test/other#anchor",
+                sha256="<sha256>",
+            ),
+        ],
+    )
     command = gap_runner.gap_cli_args(
-        CORPUS_FEATURE,
+        entry,
+        WEB_FEATURES_PIN,
         Path("/state/rep-0"),
         Path("/wpt"),
         config=Path("/wpt-gen.yml"),
         provider="gemini",
-        spec_urls=["https://example.test/a#one", "https://example.test/b#two"],
-        web_features_ref=WEB_FEATURES_PIN,
     )
 
-    assert command[:4] == ["wpt-gen", "generate", CORPUS_FEATURE, "--wpt-dir"]
-    assert command[command.index("--spec-urls") + 1] == (
-        "https://example.test/a#one,https://example.test/b#two"
-    )
-    assert command[command.index("--web-features-ref") + 1] == WEB_FEATURES_PIN
-    assert "--suggestions-only" in command
-    assert "--resume-from" not in command
-    assert command[command.index("--state-dir") + 1] == "/state/rep-0"
-    assert "--no-cache" in command
-    assert "--yes-tokens" in command
-    assert command[command.index("--config") + 1] == "/wpt-gen.yml"
-    assert command[command.index("--provider") + 1] == "gemini"
-    assert "--model" not in command
-    assert "--yes-tests" not in command
-    assert "--output-dir" not in command
+    assert command == [
+        "wpt-gen",
+        "generate",
+        CORPUS_FEATURE,
+        "--wpt-dir",
+        "/wpt",
+        "--suggestions-only",
+        "--state-dir",
+        "/state/rep-0",
+        "--no-cache",
+        "--yes-tokens",
+        "-u",
+        "https://example.test/spec#section,"
+        "https://example.test/other#anchor",
+        "--web-features-ref",
+        WEB_FEATURES_PIN,
+        "--config",
+        "/wpt-gen.yml",
+        "--provider",
+        "gemini",
+    ]
 
 
 def test_run_gap_audit_records_black_box_metadata(
@@ -314,6 +406,7 @@ def test_run_gap_audit_records_black_box_metadata(
 ) -> None:
     entry = _entry()
     rep_dir = tmp_path / "runs" / "corpus-example" / "rep-0"
+    config = _write_model_config(tmp_path)
     git_calls: list[str] = []
 
     def fake_git(wpt_dir: Path) -> str:
@@ -333,8 +426,8 @@ def test_run_gap_audit_records_black_box_metadata(
         tmp_path / "wpt",
         pin=PIN,
         canary=CANARY,
-        provider="gemini",
-        model="gemini-2.5",
+        web_features_commit=WEB_FEATURES_PIN,
+        config=config,
     )
 
     assert len(git_calls) == 2
@@ -345,15 +438,18 @@ def test_run_gap_audit_records_black_box_metadata(
         "canary": CANARY,
         "wpt_pin": PIN,
         "provider": "gemini",
-        "model": "gemini-2.5",
+        "model": "gemini-reasoning",
     }
     command = run_mock.call_args.args[0]
+    assert run_mock.call_args.kwargs["timeout"] == (
+        gap_runner.AUDIT_TIMEOUT_SECONDS
+    )
     assert command == gap_runner.gap_cli_args(
-        entry.id,
+        entry,
+        WEB_FEATURES_PIN,
         rep_dir,
         tmp_path / "wpt",
-        provider="gemini",
-        spec_urls=["https://example.test/spec#section"],
+        config=config,
     )
     assert "--resume-from" not in command
     assert "--model" not in command
@@ -391,6 +487,7 @@ def test_run_gap_audit_retries_rate_limits(
         tmp_path / "wpt",
         pin=PIN,
         canary=CANARY,
+        web_features_commit=WEB_FEATURES_PIN,
     )
 
     assert run_mock.call_count == 2
@@ -425,6 +522,7 @@ def test_run_gap_audit_retries_rate_limits_on_stdout(
         tmp_path / "wpt",
         pin=PIN,
         canary=CANARY,
+        web_features_commit=WEB_FEATURES_PIN,
     )
 
     assert run_mock.call_count == 2
@@ -458,6 +556,7 @@ def test_run_gap_audit_does_not_retry_exhausted_billing(
         tmp_path / "wpt",
         pin=PIN,
         canary=CANARY,
+        web_features_commit=WEB_FEATURES_PIN,
     )
 
     assert run_mock.call_count == 1
@@ -488,6 +587,7 @@ def test_run_gap_audit_records_generation_as_error(
         tmp_path / "wpt",
         pin=PIN,
         canary=CANARY,
+        web_features_commit=WEB_FEATURES_PIN,
     )
 
     error = _load_json(rep_dir / "error.json")
@@ -512,6 +612,7 @@ def test_run_gap_audit_rejects_non_empty_repeat_dir(
         tmp_path / "wpt",
         pin=PIN,
         canary=CANARY,
+        web_features_commit=WEB_FEATURES_PIN,
     )
 
     assert run_mock.call_count == 0
@@ -519,11 +620,77 @@ def test_run_gap_audit_rejects_non_empty_repeat_dir(
     assert "not empty" in error["error"]
 
 
+def test_run_gap_audit_records_wpt_checkout_change(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    entry = _entry()
+    rep_dir = tmp_path / "rep-0"
+    statuses = iter(["", " M test.html\n"])
+    completed = subprocess.CompletedProcess(
+        args=[], returncode=0, stdout="", stderr=""
+    )
+    monkeypatch.setattr(gap_runner, "_git_status", lambda _: next(statuses))
+    monkeypatch.setattr(subprocess, "run", Mock(return_value=completed))
+
+    gap_runner.run_gap_audit(
+        entry,
+        rep_dir,
+        tmp_path / "wpt",
+        pin=PIN,
+        canary=CANARY,
+        web_features_commit=WEB_FEATURES_PIN,
+    )
+
+    error = _load_json(rep_dir / "error.json")
+    assert error["failed"] is True
+    assert "WPT checkout changed" in error["error"]
+
+
+def test_resolve_run_config_model_provider_uses_coverage_audit_category(
+    tmp_path: Path,
+) -> None:
+    config = _write_model_config(tmp_path)
+
+    assert gap_runner.resolve_run_config_model_provider(config, None) == (
+        "gemini-reasoning",
+        "gemini",
+    )
+
+
+def test_resolve_run_config_model_provider_honors_provider_override(
+    tmp_path: Path,
+) -> None:
+    config = _write_model_config(tmp_path)
+
+    assert gap_runner.resolve_run_config_model_provider(config, "openai") == (
+        "openai-reasoning",
+        "openai",
+    )
+
+
+def test_resolve_run_config_model_provider_follows_phase_mapping(
+    tmp_path: Path,
+) -> None:
+    config = _write_model_config(tmp_path)
+    config.write_text(
+        config.read_text(encoding="utf-8").replace(
+            "coverage_audit: reasoning", "coverage_audit: lightweight"
+        ),
+        encoding="utf-8",
+    )
+
+    assert gap_runner.resolve_run_config_model_provider(config, None) == (
+        "gemini-light",
+        "gemini",
+    )
+
+
 def test_main_runs_black_box_and_writes_reports(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     manifest = _write_manifest(tmp_path)
     out = tmp_path / "out"
+    config = _write_model_config(tmp_path)
     commands: list[list[str]] = []
 
     def fake_run(
@@ -559,10 +726,8 @@ def test_main_runs_black_box_and_writes_reports(
             "1",
             "--jobs",
             "1",
-            "--provider",
-            "test-provider",
-            "--model",
-            "test-model",
+            "--config",
+            str(config),
         )
     )
 
@@ -570,21 +735,23 @@ def test_main_runs_black_box_and_writes_reports(
     assert preflight_entries == [["corpus-example"]]
     assert len(commands) == 1
     assert "--resume-from" not in commands[0]
-    assert commands[0][commands[0].index("--spec-urls") + 1] == (
-        "https://example.test/spec#section"
+    assert commands[0][commands[0].index("--state-dir") + 1] == str(
+        out / "runs" / "corpus-example" / "rep-0"
+    )
+    assert (
+        commands[0][commands[0].index("-u") + 1]
+        == "https://example.test/spec#section"
     )
     assert (
         commands[0][commands[0].index("--web-features-ref") + 1]
         == WEB_FEATURES_PIN
     )
-    assert commands[0][commands[0].index("--state-dir") + 1] == str(
-        out / "runs" / "corpus-example" / "rep-0"
-    )
+    assert commands[0][commands[0].index("--config") + 1] == str(config)
 
     score = _load_json(out / "score.json")
     assert score["mechanical_failures"] == 0
-    assert score["model"] == "test-model"
-    assert score["provider"] == "test-provider"
+    assert score["model"] == "gemini-reasoning"
+    assert score["provider"] == "gemini"
 
     meta = _load_json(out / "runs" / "corpus-example" / "rep-0" / "meta.json")
     assert meta == {
@@ -592,11 +759,65 @@ def test_main_runs_black_box_and_writes_reports(
         "feature": CORPUS_FEATURE,
         "canary": CANARY,
         "wpt_pin": PIN,
-        "provider": "test-provider",
-        "model": "test-model",
+        "provider": "gemini",
+        "model": "gemini-reasoning",
     }
     assert (out / "report.json").exists()
     assert (out / "report.md").exists()
+
+
+def test_main_defaults_to_dev_feature_set(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    manifest = _write_split_manifest(tmp_path)
+    out = tmp_path / "out"
+    selected: list[list[str]] = []
+
+    def record_preflight(
+        _manifest: object, entries: list[GapEntry], _wpt_dir: Path
+    ) -> None:
+        selected.append([entry.id for entry in entries])
+
+    def fake_audit(
+        entry: GapEntry, rep_dir: Path, _wpt_dir: Path, **_kwargs: Any
+    ) -> None:
+        _write_repeat(rep_dir, entry.id, {"R1": "UNCOVERED"})
+
+    monkeypatch.setattr(gap_runner, "run_gap_preflight", record_preflight)
+    monkeypatch.setattr(gap_runner, "run_gap_audit", fake_audit)
+
+    code = gap_runner.main(_argv(manifest, out, "--repeats", "1"))
+
+    assert code == 0
+    assert selected == [["smoke-example", "dev-example"]]
+
+
+def test_main_selects_smoke_feature_set(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    manifest = _write_split_manifest(tmp_path)
+    out = tmp_path / "out"
+    selected: list[list[str]] = []
+
+    def record_preflight(
+        _manifest: object, entries: list[GapEntry], _wpt_dir: Path
+    ) -> None:
+        selected.append([entry.id for entry in entries])
+
+    def fake_audit(
+        entry: GapEntry, rep_dir: Path, _wpt_dir: Path, **_kwargs: Any
+    ) -> None:
+        _write_repeat(rep_dir, entry.id, {"R1": "UNCOVERED"})
+
+    monkeypatch.setattr(gap_runner, "run_gap_preflight", record_preflight)
+    monkeypatch.setattr(gap_runner, "run_gap_audit", fake_audit)
+
+    code = gap_runner.main(
+        _argv(manifest, out, "--repeats", "1", "--feature-set", "smoke")
+    )
+
+    assert code == 0
+    assert selected == [["smoke-example"]]
 
 
 def test_main_rejects_stale_repeat_dir(
@@ -640,89 +861,127 @@ def test_main_preflight_failure_prevents_run(
     assert not (out / "runs" / "corpus-example" / "rep-0").exists()
 
 
+def test_main_forwards_jobs_to_thread_pool(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    manifest = _write_manifest(tmp_path)
+    out = tmp_path / "out"
+    worker_counts: list[int] = []
+    real_pool = ThreadPoolExecutor
+
+    def record_pool(*args: Any, **kwargs: Any) -> Any:
+        worker_counts.append(kwargs["max_workers"])
+        return real_pool(*args, **kwargs)
+
+    def fake_audit(
+        entry: GapEntry, rep_dir: Path, _wpt_dir: Path, **_kwargs: Any
+    ) -> None:
+        _write_repeat(rep_dir, entry.id, {"R1": "UNCOVERED"})
+
+    monkeypatch.setattr("benchmark.gap_runner.ThreadPoolExecutor", record_pool)
+    monkeypatch.setattr(
+        gap_runner, "run_gap_preflight", lambda *args, **kwargs: None
+    )
+    monkeypatch.setattr(gap_runner, "run_gap_audit", fake_audit)
+
+    code = gap_runner.main(
+        _argv(manifest, out, "--repeats", "3", "--jobs", "2")
+    )
+
+    assert code == 0
+    assert worker_counts == [2]
+
+
+@pytest.mark.parametrize(
+    ("flag", "value", "message"),
+    [
+        ("--repeats", "0", "--repeats must be at least 1"),
+        ("--jobs", "0", "--jobs must be at least 1"),
+    ],
+)
+def test_main_rejects_non_positive_counts(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    flag: str,
+    value: str,
+    message: str,
+) -> None:
+    manifest = _write_manifest(tmp_path)
+    out = tmp_path / "out"
+    run_mock = Mock()
+    monkeypatch.setattr(subprocess, "run", run_mock)
+
+    with pytest.raises(GapHarnessError, match=message):
+        gap_runner.main(_argv(manifest, out, flag, value))
+
+    run_mock.assert_not_called()
+    assert not (out / "runs").exists()
+
+
 def test_check_run_mechanics_aggregates_failure_sources(tmp_path: Path) -> None:
     statuses = {"R1": "UNCOVERED", "R2": "COVERED"}
     run_dir = _write_repeat(tmp_path / "rep-0", CORPUS_FEATURE, statuses)
-    payload, input_ids, quotes, snapshot, partitions = (
-        gap_runner.load_repeat_inputs(run_dir, CORPUS_FEATURE)
-    )
+    payload, input_ids = gap_runner.load_repeat_inputs(run_dir)
 
-    assert (
-        check_run_mechanics(
-            run_dir,
-            payload,
-            input_ids,
-            quotes,
-            snapshot,
-            PIN,
-            CANARY,
-            partitions,
-        )
-        == []
-    )
+    assert check_run_mechanics(run_dir, payload, input_ids, PIN, CANARY) == []
 
     _write_json(run_dir / "error.json", {"failed": True, "error": "boom"})
     _write_json(
         run_dir / "wpt_checkout.json",
         {"checkout": {"head": "wrong-pin", "dirty": False}},
     )
-    issues = check_run_mechanics(
-        run_dir, payload, input_ids, quotes, snapshot, PIN, CANARY, [""]
-    )
+    issues = check_run_mechanics(run_dir, payload, input_ids, PIN, CANARY)
 
     assert any("errored_run_is_error" in issue for issue in issues)
     assert any(
         "wpt_checkout_head_equals_pin_and_clean" in issue for issue in issues
     )
-    assert any("partitioned_audit_loses_no_rows" in issue for issue in issues)
 
 
-def test_load_repeat_inputs_maps_product_style_suggestions(
+def test_load_repeat_inputs_reads_structured_suggestions(
     tmp_path: Path,
 ) -> None:
     statuses = {"R1": "UNCOVERED", "R2": "COVERED", "R3": "UNCOVERED"}
     run_dir = _write_repeat(tmp_path / "rep-0", CORPUS_FEATURE, statuses)
-    payload, input_ids, quotes, snapshot, partitions = (
-        gap_runner.load_repeat_inputs(run_dir, CORPUS_FEATURE)
-    )
+    payload, input_ids = gap_runner.load_repeat_inputs(run_dir)
 
     assert payload["suggestions_by_requirement"] == {
         "R1": ["stable text for R1"],
         "R3": ["stable text for R3"],
     }
     assert UNMAPPED_SUGGESTIONS_KEY not in payload["suggestions_by_requirement"]
-    assert (
-        check_run_mechanics(
-            run_dir,
-            payload,
-            input_ids,
-            quotes,
-            snapshot,
-            PIN,
-            CANARY,
-            partitions,
-        )
-        == []
-    )
+    assert check_run_mechanics(run_dir, payload, input_ids, PIN, CANARY) == []
 
-    audit_path = run_dir / "test_suggestions.json"
-    audit_data = json.loads(audit_path.read_text(encoding="utf-8"))
-    audit_data["audit_response"] = audit_data["audit_response"].replace(
+    # A stray suggestion in the decoy audit text must be ignored.
+    data = _load_json(run_dir / "test_suggestions.json")
+    data["audit_response"] = str(data["audit_response"]).replace(
         "</test_suggestions>",
         "<test_suggestion>\n"
-        "  <description>extra suggestion</description>\n"
+        "  <description>audit-only suggestion</description>\n"
         "  <spec_quote>quote 99</spec_quote>\n"
         "</test_suggestion>\n"
         "</test_suggestions>",
     )
-    _write_json(audit_path, audit_data)
+    _write_json(run_dir / "test_suggestions.json", data)
 
-    payload, input_ids, quotes, snapshot, partitions = (
-        gap_runner.load_repeat_inputs(run_dir, CORPUS_FEATURE)
+    payload, input_ids = gap_runner.load_repeat_inputs(run_dir)
+    assert "audit-only suggestion" not in str(
+        payload["suggestions_by_requirement"]
     )
-    issues = check_run_mechanics(
-        run_dir, payload, input_ids, quotes, snapshot, PIN, CANARY, partitions
+
+    # A structured suggestion without a requirement ID is unmapped.
+    data["suggestions"].append(
+        {
+            "requirement_id": "",
+            "description": "extra suggestion",
+            "spec_quote": "quote 99",
+            "spec_url": "https://example.test/spec#section",
+        }
     )
+    _write_json(run_dir / "test_suggestions.json", data)
+
+    payload, input_ids = gap_runner.load_repeat_inputs(run_dir)
+    issues = check_run_mechanics(run_dir, payload, input_ids, PIN, CANARY)
     assert any(
         "unmapped test suggestion: extra suggestion" in i for i in issues
     )
@@ -767,6 +1026,8 @@ def test_score_only_writes_reports_and_does_not_gate_flip_rate(
         "run_gap_preflight",
         lambda *args, **kwargs: preflight_calls.append((args, kwargs)),
     )
+    run_mock = Mock()
+    monkeypatch.setattr(subprocess, "run", run_mock)
 
     code = gap_runner.main(
         _argv(manifest, out, "--repeats", "2", "--score-only")
@@ -774,6 +1035,7 @@ def test_score_only_writes_reports_and_does_not_gate_flip_rate(
 
     assert code == 0
     assert preflight_calls == []
+    run_mock.assert_not_called()
     score = _load_json(out / "score.json")
     assert score["mechanical_failures"] == 0
     assert score["model"] == "test-model"
@@ -786,7 +1048,7 @@ def test_score_only_writes_reports_and_does_not_gate_flip_rate(
     assert report["flip_rates"]["report_only"] is True
     assert report["flip_rates"]["by_entry"]["corpus-example"] == 0.5
     assert "by_kind" not in report["flip_rates"]
-    assert len(report["mechanical_checks"]) == 8
+    assert len(report["mechanical_checks"]) == 6
     assert report["entries"][0]["flip_rate"] == 0.5
 
     report_md = (out / "report.md").read_text(encoding="utf-8")
@@ -817,6 +1079,11 @@ def test_score_only_gates_mechanical_failures(tmp_path: Path) -> None:
     assert (out / "report.json").exists()
     score = _load_json(out / "score.json")
     assert score["mechanical_failures"] >= 1
+    # Flip rates stay report-only even when a mechanical check fails.
+    assert score["verdict_flip_rate"] == 0.0
+    report = _load_json(out / "report.json")
+    assert report["flip_rates"]["report_only"] is True
+    assert report["flip_rates"]["overall"] == 0.0
 
 
 def test_score_only_rejects_missing_run_dirs(tmp_path: Path) -> None:
@@ -983,27 +1250,13 @@ def test_fixture_keeps_audit_xml_checks_and_anchored_suggestions(
         anchors_by_requirement={"R1": ["anchor-r1"]},
     )
 
-    payload, input_ids, quotes, snapshot, partitions = (
-        gap_runner.load_repeat_inputs(run_dir, CORPUS_FEATURE)
-    )
+    payload, input_ids = gap_runner.load_repeat_inputs(run_dir)
     records = load_suggestions(run_dir)
 
     assert payload["suggestions_by_requirement"] == {
         "R1": ["stable text for R1"]
     }
-    assert (
-        check_run_mechanics(
-            run_dir,
-            payload,
-            input_ids,
-            quotes,
-            snapshot,
-            PIN,
-            CANARY,
-            partitions,
-        )
-        == []
-    )
+    assert check_run_mechanics(run_dir, payload, input_ids, PIN, CANARY) == []
     assert [(record.requirement_id, record.anchors) for record in records] == [
         ("R1", ["anchor-r1"])
     ]
