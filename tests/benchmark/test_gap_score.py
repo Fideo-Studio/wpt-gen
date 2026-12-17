@@ -211,6 +211,7 @@ def test_catalog_section_is_aggregate_only(tmp_path: Path) -> None:
             "behaviors_total": 6,
         },
         "untestable": {"total": 1},
+        "judge": {"reviewed": 0, "matched": 0, "failures": 0},
     }
     serialized = json.dumps(section)
     for sentinel in [
@@ -267,10 +268,12 @@ def test_build_report_markdown_renders_catalog_match() -> None:
     report = build_report_markdown(_catalog_report())
 
     assert "## Catalog match" in report
-    assert "| audiolistener | 4/4 | 3/6 | 20 | ok |" in report
+    assert "| audiolistener | 4/4 | 3/6 | 20 | n/a | n/a | ok |" in report
 
 
 def test_build_report_markdown_reports_catalog_validation_failures() -> None:
     report = build_report_markdown(_catalog_report(validation_failures=2))
 
-    assert "| audiolistener | 4/4 | 3/6 | 20 | failed (2) |" in report
+    assert (
+        "| audiolistener | 4/4 | 3/6 | 20 | n/a | n/a | failed (2) |" in report
+    )

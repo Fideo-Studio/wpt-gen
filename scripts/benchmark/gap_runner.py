@@ -54,6 +54,11 @@ from benchmark.gap_manifest import (  # noqa: E402
     load_gap_manifest,
     select_gap_entries,
 )
+from benchmark.gap_judge import (  # noqa: E402
+    judge_behavior_matches,
+    matched_judge_behavior_ids,
+    write_judge_verdicts,
+)
 from benchmark.gap_matcher import (  # noqa: E402
     CatalogScore,
     aggregate_catalog_scores,
@@ -260,6 +265,25 @@ def resolve_run_config_model_provider(
         or loaded.default_model
     )
     return model, loaded.provider
+
+
+def resolve_judge_config_model(
+    config: Path | None,
+    provider: str | None,
+) -> tuple[Any, str]:
+    """Resolve the config and model used for judge-only behaviors."""
+    loaded = load_config(
+        config_path=(
+            str(config) if config is not None else DEFAULT_CONFIG_PATH
+        ),
+        provider_override=provider,
+        require_api_key=False,
+    )
+    model = (
+        loaded.get_model_for_phase(WorkflowPhase.CONFORMANCE_EVALUATION)
+        or loaded.default_model
+    )
+    return loaded, model
 
 
 def run_gap_audit(
@@ -549,6 +573,12 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Fail when judged-behavior recall is below this.",
     )
+    parser.add_argument(
+        "--judge-cache",
+        type=Path,
+        default=None,
+        help="Optional local cache directory for private judge verdicts.",
+    )
     return parser
 
 
@@ -638,6 +668,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     frozen_ids_by_entry: dict[str, set[str]] = {}
     catalog_scores: dict[str, list[CatalogScore]] = {}
     catalog_artifacts: dict[str, list[Path]] = {}
+    judge_config: Any = None
+    judge_model = ""
     for entry, rep, rep_dir in tasks:
         try:
             payload, input_ids = load_repeat_inputs(rep_dir)
@@ -658,7 +690,35 @@ def main(argv: Sequence[str] | None = None) -> int:
             suggestions = load_suggestions(rep_dir)
             matches = match_catalog(entry_catalog, suggestions)
             problems = catalog_problems.get(entry.id, [])
-            score = score_catalog(entry_catalog, matches, problems)
+            judge_matches: set[str] = set()
+            judge_failures = 0
+            if any(behavior.judge_only for behavior in entry_catalog.behaviors):
+                if judge_config is None:
+                    judge_config, judge_model = resolve_judge_config_model(
+                        args.config, args.provider
+                    )
+                cache_dir = args.judge_cache or (args.out / "judge-cache")
+                cache_path = cache_dir / f"{entry.id}.json"
+                verdicts, judge_failures = judge_behavior_matches(
+                    catalog=entry_catalog,
+                    suggestions=suggestions,
+                    spec_quotes_by_requirement=payload[
+                        "spec_quotes_by_requirement"
+                    ],
+                    config=judge_config,
+                    model=judge_model,
+                    wpt_pin=pin,
+                    catalog_content_sha256=catalog_hashes.get(entry.id) or "",
+                    canary=canary,
+                    cache_path=cache_path,
+                )
+                write_judge_verdicts(rep_dir, verdicts)
+                judge_matches = matched_judge_behavior_ids(verdicts)
+                mechanical_failures += judge_failures
+            score = score_catalog(
+                entry_catalog, matches, problems, judge_matches=judge_matches
+            )
+            score.judge_failures = judge_failures
             artifact = write_catalog_matches(
                 rep_dir,
                 entry_catalog,

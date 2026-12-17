@@ -79,6 +79,11 @@ def catalog_section(
                     "behaviors_total": score.covered.behaviors_total,
                 },
                 "untestable": {"total": score.untestable.total},
+                "judge": {
+                    "reviewed": score.judge_reviewed,
+                    "matched": score.judge_matched,
+                    "failures": score.judge_failures,
+                },
             }
         )
     return section
@@ -222,18 +227,27 @@ def build_report_markdown(report_json: dict[str, Any]) -> str:
                 "",
                 (
                     "| entry | gaps | partial | covered suggestions "
-                    "| validation |"
+                    "| judge matched/reviewed | judge failures | validation |"
                 ),
-                "| --- | ---: | ---: | ---: | --- |",
+                "| --- | ---: | ---: | ---: | ---: | ---: | --- |",
             ]
         )
         for entry in entries:
             catalog = entry.get("catalog") or {}
+            judge = catalog.get("judge") or {}
+            judge_ratio = "n/a"
+            if (
+                judge.get("reviewed") is not None
+                and judge.get("matched") is not None
+            ):
+                judge_ratio = f"{judge.get('matched')}/{judge.get('reviewed')}"
             cells = [
                 str(entry.get("id", "")),
                 _format_ratio(catalog.get("gap")),
                 _format_ratio(catalog.get("partial")),
                 _format_covered(catalog.get("covered")),
+                judge_ratio,
+                _format_int(judge.get("failures")),
                 _format_validation(catalog.get("validation")),
             ]
             lines.append("| " + " | ".join(cells) + " |")
