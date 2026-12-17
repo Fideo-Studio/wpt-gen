@@ -1,0 +1,4 @@
+# Gap behavior catalogs are public answer keys. Changes require review by a
+# benchmark maintainer. Replace these individual owners with a benchmark-team
+# GitHub team once that team exists.
+/benchmarks/gap/catalogs/ @stefholbrook @BryanHolbrook

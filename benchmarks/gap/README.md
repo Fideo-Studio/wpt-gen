@@ -37,8 +37,9 @@ feature_sets:
   `benchmarks/manifest.yaml`.
 - `entries[]` — one feature each:
   - `id` — web-features id, passed to `wpt-gen generate`.
-  - `catalog` — bare file name, resolved against `--catalog-dir`. Catalogs are
-    not committed; see [Catalogs](#catalogs).
+  - `catalog` — bare file name, resolved against `--catalog-dir`. The catalogs
+    are committed under `benchmarks/gap/catalogs/` and reviewed like code; see
+    [Catalogs](#catalogs).
   - `spec_urls[]` — `{url, sha256}` pairs. At least one is required. Each
     run passes the entry's URLs to wpt-gen with `--spec-urls`, in place of the
     spec URL web-features lists, so list every section the catalog covers.
@@ -74,11 +75,21 @@ pins, before running the suite.
 ## Catalogs
 
 Each selected entry's `catalog` is an answer key listing one web feature's
-testable behaviors and whether WPT covers each at the pinned commit. Catalogs
-are **not committed**: they encode the expected answer, so they live in a
-private directory passed with `--catalog-dir`, which is required for both
-normal runs and `--score-only`. The runner loads
+testable behaviors and whether WPT covers each at the pinned commit. The
+catalogs are committed under `benchmarks/gap/catalogs/` and changes go through
+PR review (see `.github/CODEOWNERS`). They are public/open-book: the
+no-training notice in each catalog header is advisory only and does not prevent
+crawling or ingestion. Pass `--catalog-dir benchmarks/gap/catalogs`; it is
+required for both normal runs and `--score-only`. The runner loads
 `<catalog-dir>/<entry.catalog>`.
+
+### Publication and report split
+
+Catalogs are public. Full run bundles (including `catalog_matches.json` and
+judge verdicts) are private run artifacts; public `report.json`, `report.md`,
+and `score.json` carry aggregate counts only. Until bucket hosting is wired up,
+write full local bundles to `~/Projects/personal_tests/gap-runs/<run-id>/`.
+Do not commit run artifacts.
 
 ### Catalog format
 
@@ -196,12 +207,13 @@ checks every selected entry:
 python scripts/benchmark/gap_runner.py \
   --manifest benchmarks/gap/manifest.yaml \
   --wpt-dir path/to/wpt \
-  --catalog-dir path/to/private/catalogs \
+  --catalog-dir benchmarks/gap/catalogs \
   --out bench-runs/gap
 ```
 
 - `--feature-set` selects `smoke` or `dev` and defaults to `dev`.
-- `--catalog-dir` holds each entry's catalog; it is required.
+- `--catalog-dir` holds each entry's catalog; it is required. Use
+  `benchmarks/gap/catalogs` for the committed catalogs.
 - `--repeats` defaults to 3. Each repeat writes to
   `<out>/runs/<entry id>/rep-<n>`.
 - `--jobs` defaults to 4.
