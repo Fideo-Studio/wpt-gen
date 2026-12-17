@@ -228,6 +228,8 @@ def write_catalog_matches(
     catalog: Catalog,
     matches: list[SuggestionMatch],
     validation_problems: list[str] | None = None,
+    *,
+    gap_rows: list[dict[str, Any]] | None = None,
 ) -> Path:
     """Writes one repeat's detailed matches to the private run artifact.
 
@@ -244,6 +246,8 @@ def write_catalog_matches(
         "validation_problems": list(validation_problems or []),
         "suggestions": [asdict(match) for match in matches],
     }
+    if gap_rows is not None:
+        payload["gaps"] = gap_rows
     path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     return path
 

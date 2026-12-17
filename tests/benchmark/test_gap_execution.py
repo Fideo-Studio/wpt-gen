@@ -1353,6 +1353,13 @@ def test_score_only_writes_catalog_matches_without_spawning_wpt_gen(
         ],
     )
     monkeypatch.setattr(subprocess, "run", _fail_if_wpt_gen_runs)
+    from benchmark import gap_gaps
+
+    monkeypatch.setitem(
+        gap_gaps.GAP_REASONS,
+        (CORPUS_FEATURE, "corpus-gap"),
+        "No WPT covers the corpus gap behavior from the fixture catalog.",
+    )
 
     code = gap_runner.main(_argv(manifest, out, "--score-only"))
 
@@ -1361,6 +1368,20 @@ def test_score_only_writes_catalog_matches_without_spawning_wpt_gen(
         out / "runs" / "corpus-example" / "rep-0" / "catalog_matches.json"
     )
     assert artifact.exists()
+    artifact_json = _load_json(artifact)
+    assert artifact_json["gaps"] == [
+        {
+            "feature": CORPUS_FEATURE,
+            "behavior_id": "corpus-gap",
+            "behavior": "The corpus gap behavior.",
+            "anchors": ["anchor-r1"],
+            "tests": [],
+            "why_gap": (
+                "No WPT covers the corpus gap behavior from the fixture catalog."
+            ),
+            "matched": True,
+        }
+    ]
     report = _load_json(out / "report.json")
     catalog = report["entries"][0]["catalog"]
     assert catalog["gap"] == {"matched": 1, "total": 1}
@@ -1417,14 +1438,20 @@ def test_public_reports_do_not_leak_catalog_answer_keys(
             {
                 "id": sentinel_behavior,
                 "behavior": f"{sentinel_behavior} sentence",
-                "status": "covered",
-                "tests": [sentinel_test],
+                "status": "gap",
                 "anchors": [sentinel_anchor],
                 "terms": {"all": [sentinel_term]},
             }
         ],
     )
     monkeypatch.setattr(subprocess, "run", _fail_if_wpt_gen_runs)
+    from benchmark import gap_gaps
+
+    monkeypatch.setitem(
+        gap_gaps.GAP_REASONS,
+        (CORPUS_FEATURE, sentinel_behavior),
+        "No WPT covers the sentinel gap behavior from the fixture catalog.",
+    )
 
     code = gap_runner.main(_argv(manifest, out, "--score-only"))
 
@@ -1443,3 +1470,4 @@ def test_public_reports_do_not_leak_catalog_answer_keys(
     ).read_text(encoding="utf-8")
     assert sentinel_behavior in artifact_text
     assert sentinel_anchor in artifact_text
+    assert "why_gap" in artifact_text

@@ -47,6 +47,7 @@ from benchmark.gap_catalog import (  # noqa: E402
     load_catalog,
     validate_catalog_against_checkout,
 )
+from benchmark.gap_gaps import gap_rows  # noqa: E402
 from benchmark.gap_manifest import (  # noqa: E402
     GapEntry,
     GapManifestError,
@@ -637,13 +638,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             suggestions = load_suggestions(rep_dir)
             matches = match_catalog(entry_catalog, suggestions)
             problems = catalog_problems.get(entry.id, [])
+            score = score_catalog(entry_catalog, matches, problems)
             artifact = write_catalog_matches(
-                rep_dir, entry_catalog, matches, problems
+                rep_dir,
+                entry_catalog,
+                matches,
+                problems,
+                gap_rows=gap_rows(entry_catalog, score.gap_matched_ids),
             )
             catalog_artifacts.setdefault(entry.id, []).append(artifact)
-            catalog_scores.setdefault(entry.id, []).append(
-                score_catalog(entry_catalog, matches, problems)
-            )
+            catalog_scores.setdefault(entry.id, []).append(score)
         except (GapHarnessError, OSError) as exc:
             mechanical_failures += 1
             sys.stderr.write(f"[warn] {entry.id} rep-{rep}: {exc}\n")
