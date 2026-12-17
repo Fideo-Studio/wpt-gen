@@ -74,7 +74,9 @@ from benchmark.gap_scoring import (  # noqa: E402
     MECHANICAL_CHECKS,
     UNMAPPED_SUGGESTIONS_KEY,
     GapHarnessError,
+    GapQualityThresholds,
     GapScoreSummary,
+    check_gap_quality_gates,
     check_run_mechanics,
     resolve_run_model_provider,
     summarize_flip_rates,
@@ -529,6 +531,24 @@ def _build_parser() -> argparse.ArgumentParser:
             "recorded in run metadata."
         ),
     )
+    parser.add_argument(
+        "--min-gap-recall",
+        type=float,
+        default=None,
+        help="Fail when worst-entry or aggregate gap recall is below this.",
+    )
+    parser.add_argument(
+        "--max-mechanical-issues",
+        type=int,
+        default=0,
+        help="Fail when mechanical failures exceed this count.",
+    )
+    parser.add_argument(
+        "--min-judged-recall",
+        type=float,
+        default=None,
+        help="Fail when judged-behavior recall is below this.",
+    )
     return parser
 
 
@@ -673,6 +693,24 @@ def main(argv: Sequence[str] | None = None) -> int:
         model=model,
         provider=provider,
     )
+    thresholds = GapQualityThresholds(
+        min_gap_recall=args.min_gap_recall,
+        max_mechanical_issues=args.max_mechanical_issues,
+        min_judged_recall=args.min_judged_recall,
+    )
+    gap_recalls = {
+        entry.id: (
+            catalog_results[entry.id].gap.matched,
+            catalog_results[entry.id].gap.total,
+        )
+        for entry in selected
+        if entry.id in catalog_results
+    }
+    gate_failures = check_gap_quality_gates(
+        mechanical_failures=mechanical_failures,
+        gap_recalls=gap_recalls,
+        thresholds=thresholds,
+    )
     report_json: dict[str, Any] = {
         "summary": asdict(summary),
         "flip_rates": flip_report,
@@ -687,6 +725,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         "manifest": str(args.manifest),
         "repeats": repeats,
         "mechanical_checks": list(MECHANICAL_CHECKS),
+        "quality_gates": {
+            "thresholds": asdict(thresholds),
+            "failures": gate_failures,
+        },
         "entries": [
             {
                 "id": entry.id,
@@ -709,7 +751,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     report_md = build_report_markdown(report_json)
     (args.out / "report.md").write_text(report_md, encoding="utf-8")
 
-    return 1 if mechanical_failures > 0 else 0
+    for failure in gate_failures:
+        sys.stderr.write(f"[gate] {failure}\n")
+    return 1 if gate_failures else 0
 
 
 if __name__ == "__main__":

@@ -135,6 +135,7 @@ def build_report_markdown(report_json: dict[str, Any]) -> str:
     flips: dict[str, Any] = report_json.get("flip_rates", {})
     provenance: dict[str, Any] = report_json.get("provenance") or {}
     catalog_provenance: dict[str, Any] = provenance.get("catalogs") or {}
+    gates: dict[str, Any] = report_json.get("quality_gates") or {}
     lines = [
         "# Gap Analysis Report",
         "",
@@ -180,6 +181,27 @@ def build_report_markdown(report_json: dict[str, Any]) -> str:
     )
     for name in report_json.get("mechanical_checks", []):
         lines.append(f"- `{name}`")
+    if gates:
+        lines.extend(["", "## Quality gates", ""])
+        thresholds = gates.get("thresholds") or {}
+        lines.extend(
+            [
+                (
+                    f"min_gap_recall: `{thresholds.get('min_gap_recall')}` · "
+                    "max_mechanical_issues: "
+                    f"`{thresholds.get('max_mechanical_issues')}` · "
+                    "min_judged_recall: "
+                    f"`{thresholds.get('min_judged_recall')}`"
+                ),
+                "",
+            ]
+        )
+        failures = gates.get("failures") or []
+        if failures:
+            lines.append("Failures:")
+            lines.extend(f"- {failure}" for failure in failures)
+        else:
+            lines.append("No gate failures.")
     lines.extend(
         ["", "## Verdict flip rate", "", "Report only; never gated.", ""]
     )

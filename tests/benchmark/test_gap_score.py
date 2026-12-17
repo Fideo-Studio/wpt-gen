@@ -151,6 +151,27 @@ def test_build_report_markdown_uses_na_for_absent_values() -> None:
     assert "No catalog provenance recorded." in report
 
 
+def test_build_report_markdown_renders_quality_gates() -> None:
+    report = build_report_markdown(
+        {
+            "summary": {"mechanical_failures": 1},
+            "flip_rates": {"overall": 0.0, "by_entry": {}},
+            "quality_gates": {
+                "thresholds": {
+                    "min_gap_recall": 1.0,
+                    "max_mechanical_issues": 0,
+                    "min_judged_recall": None,
+                },
+                "failures": ["mechanical failures 1 > 0"],
+            },
+        }
+    )
+
+    assert "## Quality gates" in report
+    assert "min_gap_recall: `1.0`" in report
+    assert "- mechanical failures 1 > 0" in report
+
+
 def test_absent_summary_defaults_are_reportable() -> None:
     assert _absent_summary().verdict_flip_rate is None
     assert _absent_summary().mechanical_failures is None
