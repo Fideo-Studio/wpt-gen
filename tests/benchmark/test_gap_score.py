@@ -27,6 +27,7 @@ from benchmark.gap_matcher import (
 from benchmark.gap_score_report import (
     build_report_markdown,
     catalog_section,
+    provenance_section,
     write_score,
 )
 from benchmark.gap_scoring import GapScoreSummary
@@ -57,6 +58,46 @@ def test_write_score_records_flip_rate(tmp_path: Path) -> None:
     assert data["provider"] == "test-provider"
 
 
+def test_provenance_section_is_paths_and_hashes_only() -> None:
+    section = provenance_section(
+        repo_commit="abc123",
+        wpt_pin="wpt-pin",
+        web_features_commit="wf-pin",
+        catalog_paths={
+            "audiolistener": "benchmarks/gap/catalogs/audiolistener.yaml"
+        },
+        catalog_hashes={"audiolistener": "catalog-hash"},
+    )
+
+    assert section == {
+        "repo_commit": "abc123",
+        "wpt_pin": "wpt-pin",
+        "web_features_commit": "wf-pin",
+        "catalogs": {
+            "audiolistener": {
+                "path": "benchmarks/gap/catalogs/audiolistener.yaml",
+                "sha256": "catalog-hash",
+            }
+        },
+    }
+    serialized = json.dumps(section)
+    for sentinel in ["behavior-id", "anchor-id", "term", "raw problem text"]:
+        assert sentinel not in serialized
+
+
+def test_provenance_section_records_missing_hash_as_none() -> None:
+    section = provenance_section(
+        repo_commit=None,
+        wpt_pin="wpt-pin",
+        web_features_commit="wf-pin",
+        catalog_paths={"broken": "catalogs/broken.yaml"},
+        catalog_hashes={},
+    )
+
+    assert section["repo_commit"] is None
+    assert section["catalogs"]["broken"]["sha256"] is None
+
+
 def test_build_report_markdown_shows_checks_and_flip_rates() -> None:
     report_json: dict[str, Any] = {
         "summary": {"mechanical_failures": 0, "model": "m", "provider": "p"},
@@ -66,6 +107,16 @@ def test_build_report_markdown_shows_checks_and_flip_rates() -> None:
             "report_only": True,
         },
         "wpt_pin": "pin-value",
+        "provenance": {
+            "repo_commit": "abc123",
+            "web_features_commit": "wf-pin",
+            "catalogs": {
+                "corpus-example": {
+                    "path": "catalogs/corpus-example.yaml",
+                    "sha256": "catalog-hash",
+                }
+            },
+        },
         "repeats": 3,
         "mechanical_checks": ["errored_run_is_error"],
     }
@@ -81,6 +132,12 @@ def test_build_report_markdown_shows_checks_and_flip_rates() -> None:
     assert "| corpus-example | 0.25 |" in report
     assert "model: m" in report
     assert "provider: p" in report
+    assert "Repo commit: `abc123`" in report
+    assert "web-features commit: `wf-pin`" in report
+    assert (
+        "| corpus-example | `catalogs/corpus-example.yaml` | `catalog-hash` |"
+        in report
+    )
 
 
 def test_build_report_markdown_uses_na_for_absent_values() -> None:
@@ -90,6 +147,8 @@ def test_build_report_markdown_uses_na_for_absent_values() -> None:
     assert "Overall: n/a" in report
     assert "model: n/a" in report
     assert "provider: n/a" in report
+    assert "Repo commit: `n/a`" in report
+    assert "No catalog provenance recorded." in report
 
 
 def test_absent_summary_defaults_are_reportable() -> None:

@@ -25,6 +25,29 @@ from benchmark.gap_matcher import CatalogScore
 from benchmark.gap_scoring import GapScoreSummary
 
 
+def provenance_section(
+    *,
+    repo_commit: str | None,
+    wpt_pin: str,
+    web_features_commit: str,
+    catalog_paths: dict[str, str],
+    catalog_hashes: dict[str, str | None],
+) -> dict[str, Any]:
+    """Build the public provenance block: paths and hashes, never behavior detail."""
+    return {
+        "repo_commit": repo_commit,
+        "wpt_pin": wpt_pin,
+        "web_features_commit": web_features_commit,
+        "catalogs": {
+            entry_id: {
+                "path": catalog_path,
+                "sha256": catalog_hashes.get(entry_id),
+            }
+            for entry_id, catalog_path in catalog_paths.items()
+        },
+    }
+
+
 def catalog_section(
     out: Path,
     score: CatalogScore | None,
@@ -110,24 +133,51 @@ def build_report_markdown(report_json: dict[str, Any]) -> str:
     """Render the human-readable gap report, including flip-rate breakdowns."""
     summary: dict[str, Any] = report_json.get("summary", {})
     flips: dict[str, Any] = report_json.get("flip_rates", {})
+    provenance: dict[str, Any] = report_json.get("provenance") or {}
+    catalog_provenance: dict[str, Any] = provenance.get("catalogs") or {}
     lines = [
         "# Gap Analysis Report",
         "",
         (
             f"WPT pin: `{report_json.get('wpt_pin', 'n/a')}` · "
+            f"repo: `{provenance.get('repo_commit') or 'n/a'}` · "
+            f"web-features: `{provenance.get('web_features_commit') or 'n/a'}` · "
             f"repeats: {report_json.get('repeats', 'n/a')} · "
             f"model: {summary.get('model') or 'n/a'} · "
             f"provider: {summary.get('provider') or 'n/a'}"
         ),
         "",
-        "## Mechanical checks",
+        "## Provenance",
         "",
         (
-            f"Failures: {_format_int(summary.get('mechanical_failures'))}. "
-            "These gate the run."
+            "Repo commit: "
+            f"`{provenance.get('repo_commit') or 'n/a'}` · "
+            "web-features commit: "
+            f"`{provenance.get('web_features_commit') or 'n/a'}`"
         ),
         "",
     ]
+    if catalog_provenance:
+        lines.extend(["| catalog | path | sha256 |", "| --- | --- | --- |"])
+        for entry_id, info in sorted(catalog_provenance.items()):
+            lines.append(
+                f"| {entry_id} | `{info.get('path') or 'n/a'}` | "
+                f"`{info.get('sha256') or 'n/a'}` |"
+            )
+    else:
+        lines.append("No catalog provenance recorded.")
+    lines.extend(
+        [
+            "",
+            "## Mechanical checks",
+            "",
+            (
+                f"Failures: {_format_int(summary.get('mechanical_failures'))}. "
+                "These gate the run."
+            ),
+            "",
+        ]
+    )
     for name in report_json.get("mechanical_checks", []):
         lines.append(f"- `{name}`")
     lines.extend(

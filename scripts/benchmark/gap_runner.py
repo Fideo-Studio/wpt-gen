@@ -23,6 +23,7 @@ on this path.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import random
@@ -33,6 +34,7 @@ import time
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -64,6 +66,7 @@ from benchmark.gap_preflight import run_gap_preflight  # noqa: E402
 from benchmark.gap_score_report import (  # noqa: E402
     build_report_markdown,
     catalog_section,
+    provenance_section,
     write_score,
 )
 from benchmark.gap_scoring import (  # noqa: E402
@@ -87,6 +90,43 @@ MAX_RETRIES = 3
 BASE_BACKOFF_SECONDS = 5.0
 # One full suggestions-only run per dev pilot feature
 AUDIT_TIMEOUT_SECONDS = 600
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def catalog_sha256(path: Path) -> str:
+    """Hash a catalog's bytes for provenance, independent of its contents."""
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _catalog_display_path(path: Path) -> str:
+    """Show repo-relative catalog paths when possible, otherwise absolute."""
+    try:
+        return path.resolve().relative_to(_REPO_ROOT).as_posix()
+    except ValueError:
+        return path.as_posix()
+
+
+def _read_repo_commit(repo_root: Path = _REPO_ROOT) -> str | None:
+    """Ask git for the repo HEAD commit, returning None when unavailable."""
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(repo_root), "rev-parse", "HEAD"],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            env={**os.environ},
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return result.stdout.strip() or None
+
+
+@lru_cache(maxsize=1)
+def repo_commit() -> str | None:
+    """Return the cached repo commit used in run/report provenance."""
+    return _read_repo_commit()
 
 
 def assert_no_generation(run_dir: Path) -> None:
@@ -229,6 +269,9 @@ def run_gap_audit(
     web_features_commit: str,
     config: Path | None = None,
     provider: str | None = None,
+    catalog_path: str,
+    catalog_sha256: str,
+    repo_commit: str | None,
 ) -> None:
     """Run one black-box coverage audit in a fresh state directory."""
     try:
@@ -288,6 +331,15 @@ def run_gap_audit(
                     "wpt_pin": pin,
                     "provider": resolved_provider,
                     "model": model,
+                    "provenance": {
+                        "repo_commit": repo_commit,
+                        "wpt_pin": pin,
+                        "web_features_commit": web_features_commit,
+                        "catalog": {
+                            "path": catalog_path,
+                            "sha256": catalog_sha256,
+                        },
+                    },
                 },
                 indent=2,
             )
@@ -491,6 +543,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     pin = manifest.wpt_upstream_commit
     canary = manifest.canary
     web_features_commit = manifest.web_features_commit
+    commit = repo_commit()
     selected = select_gap_entries(manifest, args.feature_set)
     repeats = args.repeats
     if args.score_only:
@@ -503,9 +556,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     mechanical_failures = 0
     catalogs: dict[str, Catalog] = {}
     catalog_problems: dict[str, list[str]] = {}
+    catalog_paths: dict[str, str] = {}
+    catalog_hashes: dict[str, str | None] = {}
     for entry in selected:
+        catalog_file = entry.catalog_path(args.catalog_dir)
+        catalog_paths[entry.id] = _catalog_display_path(catalog_file)
         try:
-            catalog = load_catalog(entry.catalog_path(args.catalog_dir))
+            catalog_hashes[entry.id] = catalog_sha256(catalog_file)
+        except OSError:
+            catalog_hashes[entry.id] = None
+        try:
+            catalog = load_catalog(catalog_file)
         except ManifestError as exc:
             catalog_problems[entry.id] = [str(exc)]
             mechanical_failures += 1
@@ -543,6 +604,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                     web_features_commit=web_features_commit,
                     config=args.config,
                     provider=args.provider,
+                    catalog_path=catalog_paths[entry.id],
+                    catalog_sha256=catalog_hashes[entry.id] or "",
+                    repo_commit=commit,
                 )
                 for entry, _, rep_dir in tasks
             ]
@@ -608,6 +672,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     report_json: dict[str, Any] = {
         "summary": asdict(summary),
         "flip_rates": flip_report,
+        "provenance": provenance_section(
+            repo_commit=commit,
+            wpt_pin=pin,
+            web_features_commit=web_features_commit,
+            catalog_paths=catalog_paths,
+            catalog_hashes=catalog_hashes,
+        ),
         "wpt_pin": pin,
         "manifest": str(args.manifest),
         "repeats": repeats,

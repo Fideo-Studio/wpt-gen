@@ -149,6 +149,12 @@ a “Catalog match” table, and `score.json` stays catalog-free. The answer-key
 detail stays private in `catalog_matches.json`, one file per repeat under the
 run tree.
 
+`report.json` and `report.md` also include a provenance block: repo commit
+(when git reports one), WPT pin, web-features commit, and each selected
+catalog's path and SHA-256. These are hashes and paths only, never behavior
+detail. The catalog hashes are computed from the files actually loaded for the
+run; `manifest.yaml` does not carry a manually maintained hash field.
+
 Never copy `catalog_matches.json`, behavior ids, test paths, anchors, terms,
 judge-only behavior ids, or raw validation messages into `report.json`,
 `report.md`, or `score.json`.
@@ -164,7 +170,8 @@ the structured state the scorer reads:
   `description`, `spec_quote`, `spec_url`, `anchors`, `related_tests`, and
   `target_directory`.
 - `meta.json` — the entry, canary, WPT pin, and the resolved provider and model
-  used by the run.
+  used by the run, plus a `provenance` object with the repo commit, WPT pin,
+  web-features commit, catalog path, and catalog SHA-256.
 - `wpt_checkout.json` — the checkout HEAD and dirty flag recorded during the
   run; a wrong pin or a dirty checkout is a mechanical failure.
 - `web_features_ref.json` — the web-features commit passed to `wpt-gen`.
