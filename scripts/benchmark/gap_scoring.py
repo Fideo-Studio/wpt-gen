@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 from collections import Counter
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -250,6 +251,19 @@ def _recall(matched: int, total: int) -> float:
     if total == 0:
         return 1.0
     return matched / total
+
+
+def summarize_gap_recalls(
+    gap_recalls: Mapping[str, tuple[int, int]],
+) -> dict[str, float]:
+    """Return worst-entry and aggregate recall for the selected entries."""
+    matched = sum(matched for matched, _ in gap_recalls.values())
+    total = sum(total for _, total in gap_recalls.values())
+    worst = min(
+        (_recall(matched, total) for matched, total in gap_recalls.values()),
+        default=1.0,
+    )
+    return {"worst": worst, "aggregate": _recall(matched, total)}
 
 
 def check_gap_quality_gates(

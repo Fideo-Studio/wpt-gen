@@ -37,6 +37,7 @@ from benchmark.gap_scoring import (
     check_run_mechanics,
     resolve_run_model_provider,
 )
+from benchmark.gap_upload import BUNDLE_HASH_EXCLUDES, sha256_file, sha256_tree
 from wptgen.config import Config
 
 PIN = "ead4350d59e92c6b14484d910da87bc3096635b3"
@@ -820,6 +821,7 @@ def test_main_runs_black_box_and_writes_reports(
     monkeypatch.setattr(gap_runner, "_git_status", lambda _: "")
     monkeypatch.setattr(gap_runner, "run_gap_preflight", record_preflight)
     monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setenv("BUILD_ID", "build-123")
 
     code = gap_runner.main(
         _argv(
@@ -889,6 +891,22 @@ def test_main_runs_black_box_and_writes_reports(
     report_md = (out / "report.md").read_text(encoding="utf-8")
     assert TEST_REPO_COMMIT in report_md
     assert catalog_hash in report_md
+
+    summary = _load_json(out / "gap-summary.json")
+    assert summary == {
+        "status": "pass",
+        "worst_gap_recall": 1.0,
+        "aggregate_gap_recall": 1.0,
+        "mechanical_failures": 0,
+        "judge_failures": 0,
+        "wpt_pin": PIN,
+        "commit": TEST_REPO_COMMIT,
+        "build_id": "build-123",
+        "report_sha256": sha256_file(out / "report.md"),
+        "report_json_sha256": sha256_file(out / "report.json"),
+        "bundle_sha256": sha256_tree(out, exclude=BUNDLE_HASH_EXCLUDES),
+        "catalog_sha256s": {CORPUS_FEATURE: catalog_hash},
+    }
 
 
 def test_main_defaults_to_dev_feature_set(
@@ -1261,6 +1279,10 @@ def test_score_only_fails_on_gap_recall_threshold(tmp_path: Path) -> None:
     report = _load_json(out / "report.json")
     assert report["quality_gates"]["thresholds"]["min_gap_recall"] == 1.0
     assert report["quality_gates"]["failures"]
+    summary = _load_json(out / "gap-summary.json")
+    assert summary["status"] == "fail"
+    assert summary["worst_gap_recall"] == 0.5
+    assert summary["aggregate_gap_recall"] == 0.5
 
 
 def _judge_only_catalog_behavior() -> dict[str, Any]:

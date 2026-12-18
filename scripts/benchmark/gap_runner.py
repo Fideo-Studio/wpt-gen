@@ -16,8 +16,8 @@
 
 Runs a black-box requirements extraction and coverage audit for each manifest
 entry, scores the current gap analysis, and writes ``report.json``,
-``report.md``, and ``score.json``. No generated tests are produced or scored
-on this path.
+``report.md``, ``score.json``, and ``gap-summary.json``. No generated tests are
+produced or scored on this path.
 """
 
 from __future__ import annotations
@@ -87,7 +87,9 @@ from benchmark.gap_scoring import (  # noqa: E402
     check_run_mechanics,
     resolve_run_model_provider,
     summarize_flip_rates,
+    summarize_gap_recalls,
 )
+from benchmark.gap_upload import write_gap_summary  # noqa: E402
 from benchmark.manifest import ManifestError  # noqa: E402
 from wptgen.config import (  # noqa: E402
     DEFAULT_CONFIG_PATH,
@@ -847,6 +849,22 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     report_md = build_report_markdown(report_json)
     (args.out / "report.md").write_text(report_md, encoding="utf-8")
+
+    recalls = summarize_gap_recalls(gap_recalls)
+    write_gap_summary(
+        args.out,
+        status="fail" if gate_failures else "pass",
+        worst_gap_recall=recalls["worst"],
+        aggregate_gap_recall=recalls["aggregate"],
+        mechanical_failures=mechanical_failures,
+        judge_failures=sum(
+            result.judge_failures for result in catalog_results.values()
+        ),
+        wpt_pin=pin,
+        commit=commit,
+        build_id=os.environ.get("BUILD_ID"),
+        catalog_sha256s=catalog_hashes,
+    )
 
     for failure in gate_failures:
         sys.stderr.write(f"[gate] {failure}\n")
