@@ -227,7 +227,8 @@ def build_report_markdown(report_json: dict[str, Any]) -> str:
                 "",
                 (
                     "| entry | gaps | partial | covered suggestions "
-                    "| judge matched/reviewed | judge failures | validation |"
+                    "| judge behaviors matched / pairs reviewed "
+                    "| judge failures | validation |"
                 ),
                 "| --- | ---: | ---: | ---: | ---: | ---: | --- |",
             ]

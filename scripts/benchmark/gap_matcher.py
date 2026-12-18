@@ -95,6 +95,7 @@ class CatalogScore:
     partial_matched_ids: set[str]
     covered_matched_ids: set[str]
     covered_suggestion_ids: set[str]
+    # judge_reviewed counts pairs; judge_matched counts behaviors.
     judge_reviewed: int = 0
     judge_matched: int = 0
     judge_failures: int = 0
@@ -231,8 +232,6 @@ def write_catalog_matches(
     catalog: Catalog,
     matches: list[SuggestionMatch],
     validation_problems: list[str] | None = None,
-    *,
-    gap_rows: list[dict[str, Any]] | None = None,
 ) -> Path:
     """Writes one repeat's detailed matches to the private run artifact.
 
@@ -249,8 +248,6 @@ def write_catalog_matches(
         "validation_problems": list(validation_problems or []),
         "suggestions": [asdict(match) for match in matches],
     }
-    if gap_rows is not None:
-        payload["gaps"] = gap_rows
     path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     return path
 
@@ -275,6 +272,7 @@ def score_catalog(
     validation_problems: list[str] | None = None,
     *,
     judge_matches: set[str] | None = None,
+    judge_reviewed: int = 0,
 ) -> CatalogScore:
     """Scores one repeat's matches against an entry's catalog.
 
@@ -312,7 +310,7 @@ def score_catalog(
         partial_matched_ids=partial_ids & matched_ids,
         covered_matched_ids=covered_ids & matched_ids,
         covered_suggestion_ids=covered_suggestions,
-        judge_reviewed=len(judge_only),
+        judge_reviewed=judge_reviewed,
         judge_matched=judged_matched,
         judge_failures=0,
     )
@@ -326,7 +324,8 @@ def aggregate_catalog_scores(
     A behavior counts as matched when any repeat matched it, and a covered
     suggestion is unique by requirement id across repeats. This matches the
     reference hand score's per-run behavior on a single-repeat run and keeps
-    the headline from falling as repeats are added.
+    the headline from falling as repeats are added. Judge review pair counts
+    are summed across repeats.
     """
     gap_ids: set[str] = set()
     partial_ids: set[str] = set()
@@ -344,9 +343,7 @@ def aggregate_catalog_scores(
 
     judge_only = judge_only_ids(catalog)
     judge_failures = sum(score.judge_failures for score in scores)
-    judge_reviewed = max(
-        (score.judge_reviewed for score in scores), default=len(judge_only)
-    )
+    judge_reviewed = sum(score.judge_reviewed for score in scores)
     judged_matched = len(
         set(judge_only) & (gap_ids | partial_ids | covered_ids)
     )

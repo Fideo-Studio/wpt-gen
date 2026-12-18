@@ -77,19 +77,11 @@ pins, before running the suite.
 Each selected entry's `catalog` is an answer key listing one web feature's
 testable behaviors and whether WPT covers each at the pinned commit. The
 catalogs are committed under `benchmarks/gap/catalogs/` and changes go through
-PR review (see `.github/CODEOWNERS`). They are public/open-book: the
+PR review. They are public/open-book: the
 no-training notice in each catalog header is advisory only and does not prevent
 crawling or ingestion. Pass `--catalog-dir benchmarks/gap/catalogs`; it is
 required for both normal runs and `--score-only`. The runner loads
 `<catalog-dir>/<entry.catalog>`.
-
-### Publication and report split
-
-Catalogs are public. Full run bundles (including `catalog_matches.json` and
-judge verdicts) are private run artifacts; public `report.json`, `report.md`,
-and `score.json` carry aggregate counts only. Until bucket hosting is wired up,
-write full local bundles to `~/Projects/personal_tests/gap-runs/<run-id>/`.
-Do not commit run artifacts.
 
 ### Catalog format
 

@@ -20,6 +20,7 @@ import asyncio
 import hashlib
 import json
 import re
+import sys
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -29,14 +30,19 @@ from google.adk.runners import Runner
 from google.adk.sessions import InMemorySessionService
 from google.adk.tools.function_tool import FunctionTool
 from google.genai import types
+from jinja2 import Environment, FileSystemLoader
 
 from benchmark.gap_catalog import Behavior, Catalog
 from benchmark.gap_matcher import SuggestionRecord
-from wptgen.agents.provider import create_adk_model, setup_adk_environment
-from wptgen.config import Config
+from wptgen.agents.provider import (
+    create_adk_model,
+    qualify_adk_model,
+    setup_adk_environment,
+)
+from wptgen.config import TEMPLATE_DIR, Config
 from wptgen.models import WorkflowPhase
 
-PROMPT_VERSION = "gap-judge-v1"
+_jinja_env = Environment(loader=FileSystemLoader(TEMPLATE_DIR))
 
 
 @dataclass(frozen=True)
@@ -132,19 +138,14 @@ def _write_cache(path: Path, verdicts: dict[str, dict[str, Any]]) -> None:
     )
 
 
-def _candidate_suggestions(
-    behavior: Behavior, suggestions: list[SuggestionRecord]
-) -> list[SuggestionRecord]:
-    del behavior
-    # Judge-only behaviors have no anchors/terms, so all suggestions are
-    # candidates. The judge decides whether a suggestion covers the behavior.
-    return suggestions
-
-
 def _spec_quote_for(
     suggestion: SuggestionRecord, spec_quotes_by_requirement: dict[str, str]
 ) -> str:
     return spec_quotes_by_requirement.get(suggestion.requirement_id, "")
+
+
+def _system_instruction() -> str:
+    return _jinja_env.get_template("gap_judge_system.jinja").render()
 
 
 def _prompt(
@@ -155,22 +156,35 @@ def _prompt(
 ) -> str:
     anchors = ", ".join(suggestion.anchors) or "(none)"
     quote = spec_quote or "(none)"
-    return "\n".join(
-        [
-            "Decide whether this test suggestion covers the catalog behavior.",
-            "",
-            "Answer with the report_judgment tool only.",
-            "Set matched=true only when the suggestion clearly tests the behavior.",
-            "If the suggestion is only related, too vague, or covers a different case, set matched=false.",
-            "",
-            f"Behavior ID: {behavior.behavior_id}",
-            f"Behavior: {behavior.behavior}",
-            f"Suggestion ID: {_suggestion_id(suggestion)}",
-            f"Suggestion: {suggestion.description}",
-            f"Suggestion anchors: {anchors}",
-            f"Spec quote: {quote}",
-        ]
+    return _jinja_env.get_template("gap_judge.jinja").render(
+        behavior=behavior,
+        suggestion_id=_suggestion_id(suggestion),
+        suggestion=suggestion,
+        anchors=anchors,
+        quote=quote,
     )
+
+
+def prompt_version() -> str:
+    """Derive the cache version from the rendered judge prompts."""
+    prompt = _prompt(
+        behavior=Behavior(
+            behavior_id="prompt-version",
+            behavior="prompt-version behavior",
+            status="gap",
+            judge_only=True,
+        ),
+        suggestion=SuggestionRecord(
+            requirement_id="prompt-version",
+            description="prompt-version suggestion",
+            anchors=[],
+        ),
+        spec_quote="",
+    )
+    digest = hashlib.sha256(
+        f"{_system_instruction()}\0{prompt}".encode()
+    ).hexdigest()
+    return f"gap-judge-{digest[:12]}"
 
 
 async def _judge_once(
@@ -186,14 +200,7 @@ async def _judge_once(
     )
     if not model_string:
         model_string = model
-    if config.provider.lower() == "anthropic" and not model_string.startswith(
-        "anthropic/"
-    ):
-        model_string = f"anthropic/{model_string}"
-    elif config.provider.lower() == "openai" and not model_string.startswith(
-        "openai/"
-    ):
-        model_string = f"openai/{model_string}"
+    model_string = qualify_adk_model(config, model_string)
 
     reported: list[dict[str, Any]] = []
 
@@ -217,10 +224,7 @@ async def _judge_once(
     agent = Agent(
         name="gap_judge",
         model=create_adk_model(config, model_string),
-        instruction=(
-            "You judge whether a WPT test suggestion covers a specific "
-            "catalog behavior. Use report_judgment exactly once."
-        ),
+        instruction=_system_instruction(),
         tools=[FunctionTool(func=report_judgment)],
     )
     session_service = InMemorySessionService()
@@ -272,14 +276,17 @@ def judge_behavior_matches(
     if not judge_behaviors:
         return [], 0
 
+    version = prompt_version()
     verdicts_by_key: dict[str, dict[str, Any]] = {}
     if cache_path is not None:
         verdicts_by_key.update(_load_cache(cache_path))
 
     verdicts: list[JudgeVerdict] = []
     failures = 0
+    # Keep this sequential: the judge-only matrix is small, and each verdict
+    # rewrites the whole private cache file.
     for behavior in judge_behaviors:
-        for suggestion in _candidate_suggestions(behavior, suggestions):
+        for suggestion in suggestions:
             sid = _suggestion_id(suggestion)
             key = cache_key(
                 catalog_content_sha256=catalog_content_sha256,
@@ -287,7 +294,7 @@ def judge_behavior_matches(
                 behavior_id=behavior.behavior_id,
                 suggestion_hash_value=suggestion_hash(suggestion),
                 model=model,
-                prompt_version=PROMPT_VERSION,
+                prompt_version=version,
                 canary=canary,
             )
             cached = verdicts_by_key.get(key)
@@ -302,7 +309,7 @@ def judge_behavior_matches(
                         confidence=str(cached.get("confidence", "")),
                         judge_model=str(cached.get("judge_model", model)),
                         prompt_version=str(
-                            cached.get("prompt_version", PROMPT_VERSION)
+                            cached.get("prompt_version", version)
                         ),
                     )
                 )
@@ -319,8 +326,12 @@ def judge_behavior_matches(
                         ),
                     )
                 )
-            except Exception:
+            except Exception as exc:
                 failures += 1
+                sys.stderr.write(
+                    f"[warn] judge failed for {behavior.behavior_id} ({sid}): "
+                    f"{exc}\n"
+                )
                 continue
             verdict = JudgeVerdict(
                 behavior_id=behavior.behavior_id,
@@ -330,7 +341,7 @@ def judge_behavior_matches(
                 reason=str(raw.get("reason", "")),
                 confidence=str(raw.get("confidence", "")),
                 judge_model=model,
-                prompt_version=PROMPT_VERSION,
+                prompt_version=version,
             )
             verdicts.append(verdict)
             verdicts_by_key[key] = verdict.to_dict()

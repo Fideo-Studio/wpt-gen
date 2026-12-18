@@ -33,8 +33,7 @@ import sys
 import time
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import asdict
-from functools import lru_cache
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
@@ -47,7 +46,6 @@ from benchmark.gap_catalog import (  # noqa: E402
     load_catalog,
     validate_catalog_against_checkout,
 )
-from benchmark.gap_gaps import gap_rows  # noqa: E402
 from benchmark.gap_manifest import (  # noqa: E402
     GapEntry,
     GapManifestError,
@@ -61,6 +59,7 @@ from benchmark.gap_judge import (  # noqa: E402
 )
 from benchmark.gap_matcher import (  # noqa: E402
     CatalogScore,
+    SuggestionRecord,
     aggregate_catalog_scores,
     load_suggestions,
     match_catalog,
@@ -68,7 +67,10 @@ from benchmark.gap_matcher import (  # noqa: E402
     write_catalog_matches,
 )
 from benchmark.gap_payload import GapPayload  # noqa: E402
-from benchmark.gap_preflight import run_gap_preflight  # noqa: E402
+from benchmark.gap_preflight import (  # noqa: E402
+    _git_output,
+    run_gap_preflight,
+)
 from benchmark.gap_score_report import (  # noqa: E402
     build_report_markdown,
     catalog_section,
@@ -89,6 +91,7 @@ from benchmark.gap_scoring import (  # noqa: E402
 from benchmark.manifest import ManifestError  # noqa: E402
 from wptgen.config import (  # noqa: E402
     DEFAULT_CONFIG_PATH,
+    Config,
     load_config,
 )
 from wptgen.models import WorkflowPhase  # noqa: E402
@@ -100,6 +103,13 @@ BASE_BACKOFF_SECONDS = 5.0
 AUDIT_TIMEOUT_SECONDS = 600
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+@dataclass(frozen=True)
+class JudgeRepeatResult:
+    matched_behavior_ids: set[str]
+    reviewed: int
+    failures: int
 
 
 def catalog_sha256(path: Path) -> str:
@@ -115,26 +125,12 @@ def _catalog_display_path(path: Path) -> str:
         return path.as_posix()
 
 
-def _read_repo_commit(repo_root: Path = _REPO_ROOT) -> str | None:
-    """Ask git for the repo HEAD commit, returning None when unavailable."""
+def repo_commit(repo_root: Path = _REPO_ROOT) -> str | None:
+    """Return the repo HEAD commit used in run/report provenance."""
     try:
-        result = subprocess.run(
-            ["git", "-C", str(repo_root), "rev-parse", "HEAD"],
-            check=True,
-            capture_output=True,
-            text=True,
-            timeout=10,
-            env={**os.environ},
-        )
-    except (OSError, subprocess.SubprocessError):
+        return _git_output(repo_root, "rev-parse", "HEAD").strip() or None
+    except GapHarnessError:
         return None
-    return result.stdout.strip() or None
-
-
-@lru_cache(maxsize=1)
-def repo_commit() -> str | None:
-    """Return the cached repo commit used in run/report provenance."""
-    return _read_repo_commit()
 
 
 def assert_no_generation(run_dir: Path) -> None:
@@ -242,6 +238,17 @@ def _prepare_repeat_dir(rep_dir: Path) -> None:
     rep_dir.mkdir(parents=True)
 
 
+def _load_gap_config(config: Path | None, provider: str | None) -> Config:
+    """Load the config for metadata and judge-only scoring, without a key."""
+    return load_config(
+        config_path=(
+            str(config) if config is not None else DEFAULT_CONFIG_PATH
+        ),
+        provider_override=provider,
+        require_api_key=False,
+    )
+
+
 def resolve_run_config_model_provider(
     config: Path | None,
     provider: str | None,
@@ -253,13 +260,7 @@ def resolve_run_config_model_provider(
     ``Config.get_model_for_phase``. The API key is not required here because
     this only records run metadata.
     """
-    loaded = load_config(
-        config_path=(
-            str(config) if config is not None else DEFAULT_CONFIG_PATH
-        ),
-        provider_override=provider,
-        require_api_key=False,
-    )
+    loaded = _load_gap_config(config, provider)
     model = (
         loaded.get_model_for_phase(WorkflowPhase.COVERAGE_AUDIT)
         or loaded.default_model
@@ -270,20 +271,47 @@ def resolve_run_config_model_provider(
 def resolve_judge_config_model(
     config: Path | None,
     provider: str | None,
-) -> tuple[Any, str]:
+) -> tuple[Config, str]:
     """Resolve the config and model used for judge-only behaviors."""
-    loaded = load_config(
-        config_path=(
-            str(config) if config is not None else DEFAULT_CONFIG_PATH
-        ),
-        provider_override=provider,
-        require_api_key=False,
-    )
+    loaded = _load_gap_config(config, provider)
     model = (
         loaded.get_model_for_phase(WorkflowPhase.CONFORMANCE_EVALUATION)
         or loaded.default_model
     )
     return loaded, model
+
+
+def judge_repeat(
+    *,
+    rep_dir: Path,
+    catalog: Catalog,
+    suggestions: list[SuggestionRecord],
+    spec_quotes_by_requirement: dict[str, str],
+    config: Config,
+    model: str,
+    wpt_pin: str,
+    catalog_content_sha256: str,
+    canary: str,
+    cache_path: Path,
+) -> JudgeRepeatResult:
+    """Judge one repeat's suggestions and write its private verdicts."""
+    verdicts, failures = judge_behavior_matches(
+        catalog=catalog,
+        suggestions=suggestions,
+        spec_quotes_by_requirement=spec_quotes_by_requirement,
+        config=config,
+        model=model,
+        wpt_pin=wpt_pin,
+        catalog_content_sha256=catalog_content_sha256,
+        canary=canary,
+        cache_path=cache_path,
+    )
+    write_judge_verdicts(rep_dir, verdicts)
+    return JudgeRepeatResult(
+        matched_behavior_ids=matched_judge_behavior_ids(verdicts),
+        reviewed=len(verdicts),
+        failures=failures,
+    )
 
 
 def run_gap_audit(
@@ -664,12 +692,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             for future in as_completed(futures):
                 future.result()
 
+    judge_config, judge_model = resolve_judge_config_model(
+        args.config, args.provider
+    )
+    judge_cache_dir = args.judge_cache or (args.out / "judge-cache")
     repeats_by_entry: dict[str, dict[str, GapPayload]] = {}
     frozen_ids_by_entry: dict[str, set[str]] = {}
     catalog_scores: dict[str, list[CatalogScore]] = {}
     catalog_artifacts: dict[str, list[Path]] = {}
-    judge_config: Any = None
-    judge_model = ""
     for entry, rep, rep_dir in tasks:
         try:
             payload, input_ids = load_repeat_inputs(rep_dir)
@@ -691,15 +721,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             matches = match_catalog(entry_catalog, suggestions)
             problems = catalog_problems.get(entry.id, [])
             judge_matches: set[str] = set()
+            judge_reviewed = 0
             judge_failures = 0
             if any(behavior.judge_only for behavior in entry_catalog.behaviors):
-                if judge_config is None:
-                    judge_config, judge_model = resolve_judge_config_model(
-                        args.config, args.provider
-                    )
-                cache_dir = args.judge_cache or (args.out / "judge-cache")
-                cache_path = cache_dir / f"{entry.id}.json"
-                verdicts, judge_failures = judge_behavior_matches(
+                judge_result = judge_repeat(
+                    rep_dir=rep_dir,
                     catalog=entry_catalog,
                     suggestions=suggestions,
                     spec_quotes_by_requirement=payload[
@@ -710,21 +736,22 @@ def main(argv: Sequence[str] | None = None) -> int:
                     wpt_pin=pin,
                     catalog_content_sha256=catalog_hashes.get(entry.id) or "",
                     canary=canary,
-                    cache_path=cache_path,
+                    cache_path=judge_cache_dir / f"{entry.id}.json",
                 )
-                write_judge_verdicts(rep_dir, verdicts)
-                judge_matches = matched_judge_behavior_ids(verdicts)
+                judge_matches = judge_result.matched_behavior_ids
+                judge_reviewed = judge_result.reviewed
+                judge_failures = judge_result.failures
                 mechanical_failures += judge_failures
             score = score_catalog(
-                entry_catalog, matches, problems, judge_matches=judge_matches
-            )
-            score.judge_failures = judge_failures
-            artifact = write_catalog_matches(
-                rep_dir,
                 entry_catalog,
                 matches,
                 problems,
-                gap_rows=gap_rows(entry_catalog, score.gap_matched_ids),
+                judge_matches=judge_matches,
+                judge_reviewed=judge_reviewed,
+            )
+            score.judge_failures = judge_failures
+            artifact = write_catalog_matches(
+                rep_dir, entry_catalog, matches, problems
             )
             catalog_artifacts.setdefault(entry.id, []).append(artifact)
             catalog_scores.setdefault(entry.id, []).append(score)
@@ -766,9 +793,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         for entry in selected
         if entry.id in catalog_results
     }
+    # Gate on judge-only behaviors; judge_reviewed counts reviewed pairs.
+    judged_recalls = {
+        entry.id: (
+            catalog_results[entry.id].judge_matched,
+            len(catalog_results[entry.id].judge_only),
+        )
+        for entry in selected
+        if entry.id in catalog_results
+    }
     gate_failures = check_gap_quality_gates(
         mechanical_failures=mechanical_failures,
         gap_recalls=gap_recalls,
+        judged_recalls=judged_recalls,
         thresholds=thresholds,
     )
     report_json: dict[str, Any] = {

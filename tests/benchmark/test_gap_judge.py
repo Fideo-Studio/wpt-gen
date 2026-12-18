@@ -16,19 +16,22 @@
 
 import json
 from pathlib import Path
+from typing import Any
 
 import pytest
 import yaml
 
-from benchmark.gap_catalog import load_catalog
+from benchmark import gap_judge
+from benchmark.gap_catalog import Catalog, load_catalog
 from benchmark.gap_judge import (
     judge_behavior_matches,
     matched_judge_behavior_ids,
 )
 from benchmark.gap_matcher import SuggestionRecord, match_catalog, score_catalog
+from wptgen.config import Config
 
 
-def _catalog(tmp_path: Path) -> object:
+def _catalog(tmp_path: Path) -> Catalog:
     path = tmp_path / "audiolistener.yaml"
     path.write_text(
         yaml.safe_dump(
@@ -53,6 +56,60 @@ def _catalog(tmp_path: Path) -> object:
     return load_catalog(path)
 
 
+def _config() -> Config:
+    return Config(
+        provider="gemini",
+        default_model="test-model",
+        api_key=None,
+        categories={},
+        phase_model_mapping={},
+    )
+
+
+def _patch_judge(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    result: dict[str, Any] | None = None,
+    error: Exception | None = None,
+) -> dict[str, int]:
+    calls = {"n": 0}
+
+    async def fake_judge_once(**kwargs: Any) -> dict[str, Any]:
+        calls["n"] += 1
+        if error is not None:
+            raise error
+        return result or {
+            "matched": True,
+            "evidence": "e",
+            "reason": "r",
+            "confidence": "high",
+        }
+
+    monkeypatch.setattr("benchmark.gap_judge._judge_once", fake_judge_once)
+    return calls
+
+
+def _judge_kwargs(
+    catalog: Catalog,
+    suggestions: list[SuggestionRecord],
+    cache_path: Path,
+    *,
+    config: Config | None = None,
+    model: str = "test-model",
+) -> dict[str, Any]:
+    return {
+        "catalog": catalog,
+        "suggestions": suggestions,
+        "spec_quotes_by_requirement": {},
+        "config": config or _config(),
+        "model": model,
+        "wpt_pin": "pin",
+        "catalog_content_sha256": "hash",
+        "canary": "canary",
+        "cache_path": cache_path,
+    }
+
+
 def test_judge_only_behavior_unmatched_without_verdict(tmp_path: Path) -> None:
     catalog = _catalog(tmp_path)
     suggestions = [
@@ -61,8 +118,8 @@ def test_judge_only_behavior_unmatched_without_verdict(tmp_path: Path) -> None:
         )
     ]
 
-    matches = match_catalog(catalog, suggestions)  # type: ignore[arg-type]
-    score = score_catalog(catalog, matches)  # type: ignore[arg-type]
+    matches = match_catalog(catalog, suggestions)
+    score = score_catalog(catalog, matches)
 
     assert score.covered.behaviors_matched == 0
     assert score.covered.behaviors_total == 1
@@ -79,29 +136,17 @@ def test_judge_positive_verdict_matches(
             [],
         )
     ]
-
-    async def fake_judge_once(**kwargs):  # type: ignore[no-untyped-def]
-        return {
-            "matched": True,
-            "evidence": "covers interface",
-            "reason": "ok",
-            "confidence": "high",
-        }
-
-    monkeypatch.setattr("benchmark.gap_judge._judge_once", fake_judge_once)
+    _patch_judge(monkeypatch)
 
     verdicts, failures = judge_behavior_matches(
-        catalog=catalog,  # type: ignore[arg-type]
-        suggestions=suggestions,
-        spec_quotes_by_requirement={},
-        config=object(),  # type: ignore[arg-type]
-        model="test-model",
-        wpt_pin="pin",
-        catalog_content_sha256="hash",
-        canary="canary",
-        cache_path=tmp_path / "cache.json",
+        **_judge_kwargs(catalog, suggestions, tmp_path / "cache.json")
     )
-    score = score_catalog(catalog, [], judge_matches=matched_judge_behavior_ids(verdicts))  # type: ignore[arg-type]
+    score = score_catalog(
+        catalog,
+        [],
+        judge_matches=matched_judge_behavior_ids(verdicts),
+        judge_reviewed=len(verdicts),
+    )
 
     assert failures == 0
     assert len(verdicts) == 1
@@ -117,32 +162,12 @@ def test_judge_cache_hit_does_not_call_judge(
     suggestions = [
         SuggestionRecord("R1", "idlharness validates AudioListener members", [])
     ]
-    calls = {"n": 0}
-
-    async def fake_judge_once(**kwargs):  # type: ignore[no-untyped-def]
-        calls["n"] += 1
-        return {
-            "matched": True,
-            "evidence": "e",
-            "reason": "r",
-            "confidence": "high",
-        }
-
-    monkeypatch.setattr("benchmark.gap_judge._judge_once", fake_judge_once)
+    calls = _patch_judge(monkeypatch)
     cache = tmp_path / "cache.json"
-    kwargs = {
-        "catalog": catalog,  # type: ignore[arg-type]
-        "suggestions": suggestions,
-        "spec_quotes_by_requirement": {},
-        "config": object(),  # type: ignore[arg-type]
-        "model": "test-model",
-        "wpt_pin": "pin",
-        "catalog_content_sha256": "hash",
-        "canary": "canary",
-        "cache_path": cache,
-    }
-    judge_behavior_matches(**kwargs)  # type: ignore[arg-type]
-    judge_behavior_matches(**kwargs)  # type: ignore[arg-type]
+    kwargs = _judge_kwargs(catalog, suggestions, cache)
+
+    judge_behavior_matches(**kwargs)
+    judge_behavior_matches(**kwargs)
 
     assert calls["n"] == 1
     payload = json.loads(cache.read_text(encoding="utf-8"))
@@ -156,60 +181,64 @@ def test_judge_cache_miss_on_key_change(
     suggestions = [
         SuggestionRecord("R1", "idlharness validates AudioListener members", [])
     ]
-    calls = {"n": 0}
+    calls = _patch_judge(monkeypatch)
+    common = _judge_kwargs(catalog, suggestions, tmp_path / "cache.json")
 
-    async def fake_judge_once(**kwargs):  # type: ignore[no-untyped-def]
-        calls["n"] += 1
-        return {
-            "matched": True,
-            "evidence": "e",
-            "reason": "r",
-            "confidence": "high",
-        }
-
-    monkeypatch.setattr("benchmark.gap_judge._judge_once", fake_judge_once)
-    cache = tmp_path / "cache.json"
-    common = {
-        "catalog": catalog,  # type: ignore[arg-type]
-        "suggestions": suggestions,
-        "spec_quotes_by_requirement": {},
-        "config": object(),  # type: ignore[arg-type]
-        "model": "test-model",
-        "wpt_pin": "pin",
-        "catalog_content_sha256": "hash",
-        "canary": "canary",
-        "cache_path": cache,
-    }
-    judge_behavior_matches(**common)  # type: ignore[arg-type]
-    judge_behavior_matches(**{**common, "model": "other-model"})  # type: ignore[arg-type]
+    judge_behavior_matches(**common)
+    judge_behavior_matches(**{**common, "model": "other-model"})
 
     assert calls["n"] == 2
 
 
-def test_judge_failure_is_reported(
+def test_prompt_version_tracks_rendered_prompt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    original = gap_judge._prompt
+    baseline = gap_judge.prompt_version()
+
+    def changed_prompt(**kwargs: Any) -> str:
+        return original(**kwargs) + "\nchanged"
+
+    monkeypatch.setattr(gap_judge, "_prompt", changed_prompt)
+
+    assert gap_judge.prompt_version() != baseline
+
+
+def test_judge_cache_miss_on_prompt_change(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     catalog = _catalog(tmp_path)
     suggestions = [
         SuggestionRecord("R1", "idlharness validates AudioListener members", [])
     ]
+    calls = _patch_judge(monkeypatch)
+    versions = iter(["gap-judge-old", "gap-judge-new"])
+    monkeypatch.setattr(gap_judge, "prompt_version", lambda: next(versions))
+    kwargs = _judge_kwargs(catalog, suggestions, tmp_path / "cache.json")
 
-    async def fake_judge_once(**kwargs):  # type: ignore[no-untyped-def]
-        raise RuntimeError("boom")
+    judge_behavior_matches(**kwargs)
+    judge_behavior_matches(**kwargs)
 
-    monkeypatch.setattr("benchmark.gap_judge._judge_once", fake_judge_once)
+    assert calls["n"] == 2
+
+
+def test_judge_failure_is_reported(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    catalog = _catalog(tmp_path)
+    suggestions = [
+        SuggestionRecord("R1", "idlharness validates AudioListener members", [])
+    ]
+    _patch_judge(monkeypatch, error=RuntimeError("boom"))
 
     verdicts, failures = judge_behavior_matches(
-        catalog=catalog,  # type: ignore[arg-type]
-        suggestions=suggestions,
-        spec_quotes_by_requirement={},
-        config=object(),  # type: ignore[arg-type]
-        model="test-model",
-        wpt_pin="pin",
-        catalog_content_sha256="hash",
-        canary="canary",
-        cache_path=tmp_path / "cache.json",
+        **_judge_kwargs(catalog, suggestions, tmp_path / "cache.json")
     )
 
     assert verdicts == []
     assert failures == 1
+    err = capsys.readouterr().err
+    assert "judge failed for interface-members-exist" in err
+    assert "boom" in err
