@@ -41,7 +41,21 @@
 #                   the single source for the pin. Set it only to try another
 #                   commit; the harness then warns that HEAD differs from the
 #                   manifest.
+#
+# Gap suite shape is committed but inert by default: set `_SUITE=gap` only after
+# the private report bucket and IAM are provisioned and the trigger is
+# registered. An empty `_REPORT_BUCKET` keeps bundles local. There is no public
+# report surface, CDN, custom domain, or crawler-header configuration.
 substitutions:
+  _SUITE: 'eval'
+  _MANIFEST: 'benchmarks/manifest.yaml'
+  _CATALOG_DIR: 'benchmarks/gap/catalogs'
+  _GAP_SELECT: '--feature-set dev'
+  _GAP_REPEATS: '3'
+  _GAP_JOBS: '4'
+  _GAP_MIN_RECALL: '1.0'
+  _GAP_MAX_MECHANICAL: '0'
+  _REPORT_BUCKET: ''
   _PROVIDER: ''
   _JOBS: '16'
   _REPEATS: '8'
@@ -52,8 +66,8 @@ substitutions:
   _PR_NUMBER: ''
 
 steps:
-  - id: clone-wpt
-    name: gcr.io/cloud-builders/git
+  - id: read-wpt-pin
+    name: python:3.13-slim
     entrypoint: bash
     args:
       - -c
@@ -61,12 +75,22 @@ steps:
         set -euo pipefail
         pin="${_WPT_PIN}"
         if [ -z "$${pin}" ]; then
-          pin=$$(sed -n 's/^wpt_upstream_commit: *//p' benchmarks/manifest.yaml)
+          pin=$$(sed -n 's/^wpt_upstream_commit: *//p' "${_MANIFEST}")
         fi
         if ! [[ "$${pin}" =~ ^[0-9a-f]{40}$$ ]]; then
           echo "Invalid wpt pin: '$${pin}' (expected a 40-character commit)" >&2
           exit 1
         fi
+        echo "$${pin}" > /workspace/wpt-pin
+
+  - id: clone-wpt
+    name: gcr.io/cloud-builders/git
+    entrypoint: bash
+    args:
+      - -c
+      - |
+        set -euo pipefail
+        pin=$$(cat /workspace/wpt-pin)
         echo "Checking out wpt at $${pin}"
         git clone --filter=blob:none \
           https://github.com/web-platform-tests/wpt.git /workspace/wpt
@@ -92,6 +116,10 @@ steps:
       - -c
       - |
         set -uo pipefail
+        if [ "${_SUITE}" != "eval" ]; then
+          echo "Skipping evaluator suite (_SUITE=${_SUITE})"
+          exit 0
+        fi
         apt-get update && apt-get install -y --no-install-recommends git gh
         python -m pip install --upgrade pip
         pip install -e ".[dev]"
@@ -112,7 +140,7 @@ steps:
         fi
 
         python scripts/benchmark/run_benchmark.py \
-          --manifest benchmarks/manifest.yaml \
+          --manifest "${_MANIFEST}" \
           --wpt-dir /workspace/wpt \
           --jobs "${_JOBS}" \
           --repeats "${_REPEATS}" \
@@ -144,6 +172,87 @@ steps:
               --repo "$${REPO_NAME:-GoogleChromeLabs/wpt-gen}" \
               --body-file "$${latest_report}" || true
           fi
+        fi
+
+        exit "$${bench_status}"
+
+  # Gap suite mirrors the evaluator step but stays inert unless _SUITE=gap.
+  # The runner uploads the validated private bundle (when _REPORT_BUCKET is
+  # configured) before it returns; only the aggregate report.md is commented.
+  - id: run-gap-benchmark
+    name: python:3.13-slim
+    entrypoint: bash
+    env:
+      - 'GOOGLE_GENAI_USE_VERTEXAI=true'
+      - 'GOOGLE_CLOUD_PROJECT=$PROJECT_ID'
+      - 'GOOGLE_CLOUD_LOCATION=global'
+      - 'COMMIT_SHA=$COMMIT_SHA'
+      - 'BUILD_ID=$BUILD_ID'
+      - 'PR_NUMBER=$_PR_NUMBER'
+      - 'HEAD_BRANCH=$_HEAD_BRANCH'
+      - 'BRANCH_NAME=$BRANCH_NAME'
+      - 'REPO_NAME=$REPO_FULL_NAME'
+    secretEnv: ['GH_TOKEN']
+    args:
+      - -c
+      - |
+        set -uo pipefail
+        if [ "${_SUITE}" != "gap" ]; then
+          echo "Skipping gap suite (_SUITE=${_SUITE})"
+          exit 0
+        fi
+        apt-get update && apt-get install -y --no-install-recommends git gh
+        python -m pip install --upgrade pip
+        pip install -e ".[dev]"
+        mkdir -p /workspace/bench-runs/gap
+
+        set +e
+        gap_args=()
+        if [ -n "${_PROVIDER}" ]; then
+          gap_args+=(--provider "${_PROVIDER}")
+        fi
+        if [ -n "${_GAP_SELECT}" ]; then
+          read -r -a gap_select <<< "${_GAP_SELECT}"
+          gap_args+=("$${gap_select[@]}")
+        fi
+        if [ -n "${_GAP_MIN_RECALL}" ]; then
+          gap_args+=(--min-gap-recall "${_GAP_MIN_RECALL}")
+        fi
+        gap_args+=(--max-mechanical-issues "${_GAP_MAX_MECHANICAL}")
+        if [ -n "${_REPORT_BUCKET}" ]; then
+          gap_args+=(--report-bucket "${_REPORT_BUCKET}")
+        fi
+
+        python scripts/benchmark/gap_runner.py \
+          --manifest "${_MANIFEST}" \
+          --catalog-dir "${_CATALOG_DIR}" \
+          --wpt-dir /workspace/wpt \
+          --out /workspace/bench-runs/gap \
+          "$${gap_args[@]}"
+        bench_status=$$?
+        set -e
+
+        gap_report=/workspace/bench-runs/gap/report.md
+        if [ -f "$${gap_report}" ]; then
+          echo "=================== GAP BENCHMARK REPORT ==================="
+          cat "$${gap_report}"
+          echo "============================================================="
+
+          pr_target="$${PR_NUMBER:-$${HEAD_BRANCH:-$${BRANCH_NAME}}}"
+          if [ -n "$${pr_target}" ] && [ "$${pr_target}" != "main" ] && [ -n "$${GH_TOKEN:-}" ]; then
+            if ! [[ "$${pr_target}" =~ ^[0-9]+$$ ]]; then
+              resolved_pr=$$(gh pr list --repo "$${REPO_NAME:-GoogleChromeLabs/wpt-gen}" --head "$${pr_target}" --json number -q '.[0].number' 2>/dev/null || true)
+              if [ -n "$${resolved_pr}" ]; then
+                pr_target="$${resolved_pr}"
+              fi
+            fi
+            echo "Posting gap benchmark report to PR ($${pr_target})..."
+            gh pr comment "$${pr_target}" \
+              --repo "$${REPO_NAME:-GoogleChromeLabs/wpt-gen}" \
+              --body-file "$${gap_report}" || true
+          fi
+        else
+          echo "No gap report to post." >&2
         fi
 
         exit "$${bench_status}"
