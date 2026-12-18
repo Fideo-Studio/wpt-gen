@@ -12,9 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Local bundle hashing and summary writing for the gap benchmark.
+"""Local bundle hashing, summary writing, and private bundle upload.
 
-The private bundle is uploaded separately; this module has no cloud dependency.
+The hashing and summary helpers have no cloud dependency. Uploads go through a
+small injectable backend so tests can use a fake backend and CI can inject a
+real GCS bucket/client.
 """
 
 from __future__ import annotations
@@ -22,10 +24,37 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Iterable, Mapping
-from pathlib import Path
-from typing import Any
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
+from typing import Any, Protocol
 
 BUNDLE_HASH_EXCLUDES = frozenset({"gap-summary.json"})
+ALLOWED_BUNDLE_SUFFIXES = frozenset({".json", ".md", ".log", ".txt"})
+
+
+class GapUploadError(RuntimeError):
+    """Raised when a gap bundle is unsafe or inconsistent to upload."""
+
+
+class UploadBackend(Protocol):
+    """Minimal backend interface for uploading one private object."""
+
+    def upload_file(
+        self,
+        *,
+        source: Path,
+        name: str,
+        content_type: str,
+        metadata: Mapping[str, str],
+    ) -> None:
+        """Upload source bytes to name with private access and metadata."""
+
+
+@dataclass(frozen=True)
+class UploadedObject:
+    name: str
+    sha256: str
+    content_type: str
 
 
 def sha256_file(path: Path) -> str:
@@ -89,3 +118,135 @@ def write_gap_summary(
         json.dumps(payload, indent=2) + "\n", encoding="utf-8"
     )
     return summary_path
+
+
+def validate_bundle_tree(bundle_dir: Path) -> list[Path]:
+    """Return the uploadable files or reject unsafe bundle contents."""
+    if not bundle_dir.is_dir():
+        raise GapUploadError(f"bundle directory is missing: {bundle_dir}")
+    files: list[Path] = []
+    for path in sorted(bundle_dir.rglob("*")):
+        if path.is_symlink():
+            raise GapUploadError(f"symlink in bundle: {path}")
+        if not path.is_file():
+            continue
+        relative = path.relative_to(bundle_dir)
+        parts = relative.parts
+        if relative.is_absolute() or any(
+            part in {"", ".", ".."} for part in parts
+        ):
+            raise GapUploadError(f"unsafe bundle path: {relative.as_posix()}")
+        if path.suffix.lower() not in ALLOWED_BUNDLE_SUFFIXES:
+            raise GapUploadError(
+                f"unexpected bundle file type: {relative.as_posix()}"
+            )
+        files.append(path)
+    return files
+
+
+def build_object_metadata(
+    *,
+    digest: str,
+    commit: str | None,
+    pr: str | None,
+    wpt_pin: str,
+    status: str,
+) -> dict[str, str]:
+    """Build the common private-object metadata."""
+    return {
+        "sha256": digest,
+        "commit": commit or "",
+        "pr": pr or "",
+        "wpt_pin": wpt_pin,
+        "status": status,
+    }
+
+
+def upload_bundle(
+    *,
+    bundle_dir: Path,
+    backend: UploadBackend,
+    commit: str,
+    build_id: str,
+    wpt_pin: str,
+    status: str,
+    pr: str | None = None,
+) -> list[UploadedObject]:
+    """Upload a validated bundle under an immutable commit/build prefix."""
+    files = validate_bundle_tree(bundle_dir)
+    summary_path = bundle_dir / "gap-summary.json"
+    if summary_path not in files:
+        raise GapUploadError("gap-summary.json is missing from the bundle")
+    summary = json.loads(summary_path.read_text(encoding="utf-8"))
+    bundle_hash = sha256_tree(bundle_dir, exclude=BUNDLE_HASH_EXCLUDES)
+    if summary.get("bundle_sha256") != bundle_hash:
+        raise GapUploadError("bundle hash does not match gap-summary.json")
+    if summary.get("report_sha256") != sha256_file(bundle_dir / "report.md"):
+        raise GapUploadError("report.md hash does not match the summary")
+    if summary.get("report_json_sha256") != sha256_file(
+        bundle_dir / "report.json"
+    ):
+        raise GapUploadError("report.json hash does not match the summary")
+
+    prefix = PurePosixPath(commit) / build_id
+    uploaded: list[UploadedObject] = []
+    for path in files:
+        relative = path.relative_to(bundle_dir).as_posix()
+        name = (prefix / relative).as_posix()
+        digest = sha256_file(path)
+        backend.upload_file(
+            source=path,
+            name=name,
+            content_type=_content_type(path),
+            metadata=build_object_metadata(
+                digest=digest,
+                commit=summary.get("commit") or commit,
+                pr=pr,
+                wpt_pin=summary.get("wpt_pin") or wpt_pin,
+                status=summary.get("status") or status,
+            ),
+        )
+        uploaded.append(
+            UploadedObject(
+                name=name,
+                sha256=digest,
+                content_type=_content_type(path),
+            )
+        )
+    return uploaded
+
+
+def _content_type(path: Path) -> str:
+    suffix = path.suffix.lower()
+    if suffix == ".json":
+        return "application/json"
+    if suffix == ".md":
+        return "text/markdown"
+    if suffix == ".log":
+        return "text/plain"
+    return "text/plain"
+
+
+class GCSBucketBackend:
+    """Upload backend backed by an injected GCS bucket object.
+
+    The bucket/client is supplied by CI so local runs and tests do not need
+    cloud credentials. Uploaded blobs keep the bucket's private ACLs.
+    """
+
+    def __init__(self, bucket: Any) -> None:
+        self.bucket = bucket
+
+    def upload_file(
+        self,
+        *,
+        source: Path,
+        name: str,
+        content_type: str,
+        metadata: Mapping[str, str],
+    ) -> None:
+        blob = self.bucket.blob(name)
+        blob.metadata = dict(metadata)
+        blob.upload_from_filename(
+            str(source), content_type=content_type, prepend=False
+        )
