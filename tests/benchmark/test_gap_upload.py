@@ -26,6 +26,7 @@ from benchmark.gap_upload import (
     BUNDLE_HASH_EXCLUDES,
     GapUploadError,
     GCSBucketBackend,
+    parse_report_bucket,
     sha256_file,
     sha256_tree,
     upload_bundle,
@@ -254,6 +255,20 @@ def test_upload_bundle_requires_private_summary(tmp_path: Path) -> None:
             wpt_pin="wpt-pin",
             status="fail",
         )
+
+
+def test_parse_report_bucket_accepts_gs_url_and_bare_name() -> None:
+    assert parse_report_bucket("gs://private-reports") == "private-reports"
+    assert parse_report_bucket("private-reports") == "private-reports"
+    assert parse_report_bucket(" gs://private-reports/ ") == "private-reports"
+
+
+@pytest.mark.parametrize(
+    "value", ["", "gs://", "gs://bucket/path", "https://bucket", "bad bucket"]
+)
+def test_parse_report_bucket_rejects_invalid_values(value: str) -> None:
+    with pytest.raises(GapUploadError, match="invalid report bucket"):
+        parse_report_bucket(value)
 
 
 def test_gcs_bucket_backend_uploads_without_public_acl(

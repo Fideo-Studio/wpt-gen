@@ -31,7 +31,7 @@ import shutil
 import subprocess
 import sys
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -89,7 +89,12 @@ from benchmark.gap_scoring import (  # noqa: E402
     summarize_flip_rates,
     summarize_gap_recalls,
 )
-from benchmark.gap_upload import write_gap_summary  # noqa: E402
+from benchmark.gap_upload import (  # noqa: E402
+    create_gcs_upload_backend,
+    parse_report_bucket,
+    upload_bundle,
+    write_gap_summary,
+)
 from benchmark.manifest import ManifestError  # noqa: E402
 from wptgen.config import (  # noqa: E402
     DEFAULT_CONFIG_PATH,
@@ -98,6 +103,9 @@ from wptgen.config import (  # noqa: E402
 )
 from wptgen.models import WorkflowPhase  # noqa: E402
 from wptgen.phases.report_render import RequirementAudit  # noqa: E402
+
+REPORT_BUCKET_ENV_VARS = ("GAP_REPORT_BUCKET", "REPORT_BUCKET")
+REPORT_PR_ENV_VARS = ("GAP_PR_NUMBER", "PR_NUMBER")
 
 MAX_RETRIES = 3
 BASE_BACKOFF_SECONDS = 5.0
@@ -550,6 +558,30 @@ def discover_gap_runs(
     return present, found
 
 
+def resolve_report_bucket(
+    cli_value: str | None, environ: Mapping[str, str] | None = None
+) -> str | None:
+    """Resolve the private report bucket from the CLI or environment."""
+    if cli_value:
+        return cli_value
+    env = os.environ if environ is None else environ
+    for name in REPORT_BUCKET_ENV_VARS:
+        value = env.get(name)
+        if value:
+            return value
+    return None
+
+
+def resolve_report_pr(environ: Mapping[str, str] | None = None) -> str | None:
+    """Resolve the PR number recorded in private upload metadata."""
+    env = os.environ if environ is None else environ
+    for name in REPORT_PR_ENV_VARS:
+        value = env.get(name)
+        if value:
+            return value
+    return None
+
+
 def _build_parser() -> argparse.ArgumentParser:
     """Build the gap-suite CLI parser."""
     parser = argparse.ArgumentParser(description=__doc__)
@@ -609,6 +641,14 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional local cache directory for private judge verdicts.",
     )
+    parser.add_argument(
+        "--report-bucket",
+        default=None,
+        help=(
+            "Private GCS bucket for full run bundles; overrides "
+            "GAP_REPORT_BUCKET and REPORT_BUCKET. Local runs stay on disk."
+        ),
+    )
     return parser
 
 
@@ -620,11 +660,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.jobs < 1:
         raise GapHarnessError("--jobs must be at least 1")
 
+    report_bucket = resolve_report_bucket(args.report_bucket)
+    build_id = os.environ.get("BUILD_ID")
+    if report_bucket:
+        parse_report_bucket(report_bucket)
+        if not build_id:
+            raise GapHarnessError("bucket upload requires BUILD_ID")
+
     manifest = load_gap_manifest(args.manifest)
     pin = manifest.wpt_upstream_commit
     canary = manifest.canary
     web_features_commit = manifest.web_features_commit
     commit = repo_commit()
+    if report_bucket and not commit:
+        raise GapHarnessError("bucket upload requires a repo commit")
     selected = select_gap_entries(manifest, args.feature_set)
     repeats = args.repeats
     if args.score_only:
@@ -851,9 +900,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     (args.out / "report.md").write_text(report_md, encoding="utf-8")
 
     recalls = summarize_gap_recalls(gap_recalls)
+    status = "fail" if gate_failures else "pass"
     write_gap_summary(
         args.out,
-        status="fail" if gate_failures else "pass",
+        status=status,
         worst_gap_recall=recalls["worst"],
         aggregate_gap_recall=recalls["aggregate"],
         mechanical_failures=mechanical_failures,
@@ -862,9 +912,24 @@ def main(argv: Sequence[str] | None = None) -> int:
         ),
         wpt_pin=pin,
         commit=commit,
-        build_id=os.environ.get("BUILD_ID"),
+        build_id=build_id,
         catalog_sha256s=catalog_hashes,
     )
+
+    if report_bucket:
+        if build_id is None or commit is None:
+            raise GapHarnessError(
+                "bucket upload requires BUILD_ID and a repo commit"
+            )
+        upload_bundle(
+            bundle_dir=args.out,
+            backend=create_gcs_upload_backend(report_bucket),
+            commit=commit,
+            build_id=build_id,
+            wpt_pin=pin,
+            status=status,
+            pr=resolve_report_pr(),
+        )
 
     for failure in gate_failures:
         sys.stderr.write(f"[gate] {failure}\n")

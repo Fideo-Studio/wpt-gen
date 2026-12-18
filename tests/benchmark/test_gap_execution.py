@@ -19,6 +19,7 @@ import json
 import random
 import subprocess
 import time
+from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -344,6 +345,28 @@ def _argv(manifest: Path, out: Path, *extra: str) -> list[str]:
 def _load_json(path: Path) -> Any:
     result: Any = json.loads(path.read_text(encoding="utf-8"))
     return result
+
+
+class _RecordingUploadBackend:
+    def __init__(self) -> None:
+        self.calls: list[dict[str, Any]] = []
+
+    def upload_file(
+        self,
+        *,
+        source: Path,
+        name: str,
+        content_type: str,
+        metadata: Mapping[str, str],
+    ) -> None:
+        self.calls.append(
+            {
+                "source": source,
+                "name": name,
+                "content_type": content_type,
+                "metadata": dict(metadata),
+            }
+        )
 
 
 def _write_model_config(tmp_path: Path) -> Path:
@@ -1634,3 +1657,142 @@ def test_public_reports_do_not_leak_catalog_answer_keys(
     assert "gaps" not in _load_json(
         out / "runs" / "corpus-example" / "rep-0" / "catalog_matches.json"
     )
+
+
+def test_resolve_report_bucket_prefers_cli_then_env() -> None:
+    env = {
+        "GAP_REPORT_BUCKET": "gs://gap-reports",
+        "REPORT_BUCKET": "gs://generic-reports",
+    }
+
+    assert (
+        gap_runner.resolve_report_bucket("gs://cli-reports", env)
+        == "gs://cli-reports"
+    )
+    assert gap_runner.resolve_report_bucket(None, env) == "gs://gap-reports"
+    assert (
+        gap_runner.resolve_report_bucket(
+            None, {"REPORT_BUCKET": "gs://generic-reports"}
+        )
+        == "gs://generic-reports"
+    )
+    assert gap_runner.resolve_report_bucket(None, {}) is None
+
+
+def test_resolve_report_pr_prefers_namespaced_env() -> None:
+    assert (
+        gap_runner.resolve_report_pr({"GAP_PR_NUMBER": "7", "PR_NUMBER": "42"})
+        == "7"
+    )
+    assert gap_runner.resolve_report_pr({"PR_NUMBER": "42"}) == "42"
+    assert gap_runner.resolve_report_pr({}) is None
+
+
+def test_main_without_report_bucket_keeps_bundle_local(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    manifest = _write_manifest(tmp_path)
+    out = tmp_path / "out"
+    _write_repeats(
+        out,
+        [
+            (
+                "corpus-example",
+                CORPUS_FEATURE,
+                [{"R1": "UNCOVERED", "R2": "COVERED"}],
+            )
+        ],
+    )
+    monkeypatch.delenv("GAP_REPORT_BUCKET", raising=False)
+    monkeypatch.delenv("REPORT_BUCKET", raising=False)
+    monkeypatch.setattr(
+        gap_runner,
+        "create_gcs_upload_backend",
+        lambda _: pytest.fail("upload backend must not be created"),
+    )
+
+    code = gap_runner.main(_argv(manifest, out, "--score-only"))
+
+    assert code == 0
+    assert (out / "gap-summary.json").exists()
+
+
+def test_main_uploads_bundle_when_report_bucket_configured(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    manifest = _write_manifest(tmp_path)
+    out = tmp_path / "out"
+    _write_repeats(
+        out,
+        [
+            (
+                "corpus-example",
+                CORPUS_FEATURE,
+                [{"R1": "UNCOVERED", "R2": "COVERED"}],
+            )
+        ],
+    )
+    monkeypatch.setenv("GAP_REPORT_BUCKET", "gs://env-reports")
+    monkeypatch.setenv("BUILD_ID", "build-789")
+    monkeypatch.setenv("PR_NUMBER", "42")
+    backend = _RecordingUploadBackend()
+    factory_args: list[str] = []
+
+    def fake_backend(report_bucket: str) -> _RecordingUploadBackend:
+        factory_args.append(report_bucket)
+        return backend
+
+    monkeypatch.setattr(gap_runner, "create_gcs_upload_backend", fake_backend)
+
+    code = gap_runner.main(
+        _argv(
+            manifest,
+            out,
+            "--score-only",
+            "--report-bucket",
+            "gs://cli-reports",
+        )
+    )
+
+    assert code == 0
+    assert factory_args == ["gs://cli-reports"]
+    prefix = f"{TEST_REPO_COMMIT}/build-789/"
+    uploaded = {call["name"] for call in backend.calls}
+    assert all(name.startswith(prefix) for name in uploaded)
+    assert {
+        "gap-summary.json",
+        "report.json",
+        "report.md",
+        "score.json",
+        "runs/corpus-example/rep-0/catalog_matches.json",
+    } <= {name.removeprefix(prefix) for name in uploaded}
+    for call in backend.calls:
+        assert call["metadata"] == {
+            "sha256": sha256_file(call["source"]),
+            "commit": TEST_REPO_COMMIT,
+            "pr": "42",
+            "wpt_pin": PIN,
+            "status": "pass",
+        }
+
+
+def test_main_upload_requires_build_id(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    manifest = _write_manifest(tmp_path)
+    out = tmp_path / "out"
+    _write_repeats(
+        out,
+        [
+            (
+                "corpus-example",
+                CORPUS_FEATURE,
+                [{"R1": "UNCOVERED", "R2": "COVERED"}],
+            )
+        ],
+    )
+    monkeypatch.setenv("GAP_REPORT_BUCKET", "gs://private-reports")
+    monkeypatch.delenv("BUILD_ID", raising=False)
+
+    with pytest.raises(GapHarnessError, match="BUILD_ID"):
+        gap_runner.main(_argv(manifest, out, "--score-only"))

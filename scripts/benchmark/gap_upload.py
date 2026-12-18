@@ -22,6 +22,7 @@ real GCS bucket/client.
 from __future__ import annotations
 
 import hashlib
+import importlib
 import json
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
@@ -144,6 +145,17 @@ def validate_bundle_tree(bundle_dir: Path) -> list[Path]:
     return files
 
 
+def parse_report_bucket(value: str) -> str:
+    """Return a bucket name from a gs:// URL or a bare bucket name."""
+    bucket = value.strip()
+    if bucket.startswith("gs://"):
+        bucket = bucket[len("gs://") :]
+    bucket = bucket.strip("/")
+    if not bucket or "/" in bucket or any(char.isspace() for char in bucket):
+        raise GapUploadError(f"invalid report bucket: {value}")
+    return bucket
+
+
 def build_object_metadata(
     *,
     digest: str,
@@ -250,3 +262,10 @@ class GCSBucketBackend:
         blob.upload_from_filename(
             str(source), content_type=content_type, prepend=False
         )
+
+
+def create_gcs_upload_backend(report_bucket: str) -> GCSBucketBackend:
+    """Create a GCS backend from ADC; only called when a bucket is configured."""
+    storage = importlib.import_module("google.cloud.storage")
+    bucket_name = parse_report_bucket(report_bucket)
+    return GCSBucketBackend(storage.Client().bucket(bucket_name))
