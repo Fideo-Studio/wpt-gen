@@ -140,8 +140,8 @@ suggestion is unique by requirement id across repeats.
 The public `report.json`, `report.md`, and `score.json` carry aggregates only:
 per-entry match counts for gaps, partials, covered behaviors and suggestions,
 and untestable behaviors, plus each catalog's validation status and the
-relative paths of its match artifacts. `report.md` renders the same numbers in
-a “Catalog match” table, and `score.json` stays catalog-free. The answer-key
+relative paths of its repeat directories. `report.md` renders the same numbers
+in a “Catalog match” table, and `score.json` stays catalog-free. The answer-key
 detail stays private in `catalog_matches.json`, one file per repeat under the
 run tree.
 

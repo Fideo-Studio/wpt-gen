@@ -202,7 +202,7 @@ def test_catalog_section_is_aggregate_only(tmp_path: Path) -> None:
 
     assert section == {
         "validation": {"ok": False, "failures": 1},
-        "artifacts": ["runs/foo/rep-0/catalog_matches.json"],
+        "artifacts": ["runs/foo/rep-0/"],
         "gap": {"matched": 4, "total": 4},
         "partial": {"matched": 3, "total": 6},
         "covered": {
@@ -219,8 +219,34 @@ def test_catalog_section_is_aggregate_only(tmp_path: Path) -> None:
         "gap-id",
         "covered-id",
         "raw problem text",
+        "catalog_matches.json",
+        "judge_verdicts.json",
     ]:
         assert sentinel not in serialized
+
+
+def test_build_report_markdown_omits_judge_evidence() -> None:
+    report = _catalog_report()
+    report["entries"][0]["catalog"]["judge"] = {
+        "reviewed": 1,
+        "matched": 1,
+        "failures": 0,
+        "evidence": "SENTINEL-EVIDENCE",
+        "reason": "SENTINEL-REASON",
+        "raw_prompt": "SENTINEL-PROMPT",
+    }
+
+    markdown = build_report_markdown(report)
+
+    assert "1/1" in markdown
+    for sentinel in [
+        "SENTINEL-EVIDENCE",
+        "SENTINEL-REASON",
+        "SENTINEL-PROMPT",
+        "catalog_matches.json",
+        "judge_verdicts.json",
+    ]:
+        assert sentinel not in markdown
 
 
 def test_catalog_section_without_a_catalog_omits_counts(
@@ -255,9 +281,7 @@ def _catalog_report(validation_failures: int = 0) -> dict[str, Any]:
                         "ok": validation_failures == 0,
                         "failures": validation_failures,
                     },
-                    "artifacts": [
-                        "runs/audiolistener/rep-0/catalog_matches.json"
-                    ],
+                    "artifacts": ["runs/audiolistener/rep-0/"],
                 },
             }
         ],

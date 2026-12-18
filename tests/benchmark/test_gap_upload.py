@@ -242,6 +242,23 @@ def test_upload_bundle_rejects_mismatched_summary(tmp_path: Path) -> None:
     assert backend.calls == []
 
 
+def test_validate_bundle_tree_rejects_symlinks(tmp_path: Path) -> None:
+    bundle = _write_bundle(tmp_path)
+    outside = tmp_path.parent / "outside.json"
+    outside.write_text("{}\n", encoding="utf-8")
+    (bundle / "linked.json").symlink_to(outside)
+
+    with pytest.raises(GapUploadError, match="symlink in bundle"):
+        upload_bundle(
+            bundle_dir=bundle,
+            backend=FakeUploadBackend(),
+            commit="commit-sha",
+            build_id="build-456",
+            wpt_pin="wpt-pin",
+            status="fail",
+        )
+
+
 def test_upload_bundle_requires_private_summary(tmp_path: Path) -> None:
     bundle = _write_bundle(tmp_path)
     (bundle / "gap-summary.json").unlink()

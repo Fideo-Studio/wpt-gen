@@ -60,7 +60,13 @@ def catalog_section(
             "ok": not problems,
             "failures": len(problems),
         },
-        "artifacts": [path.relative_to(out).as_posix() for path in artifacts],
+        # Name the repeat directories only; private filenames stay private.
+        "artifacts": sorted(
+            {
+                path.parent.relative_to(out).as_posix() + "/"
+                for path in artifacts
+            }
+        ),
     }
     if score is not None:
         section.update(

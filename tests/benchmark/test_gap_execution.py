@@ -1444,11 +1444,19 @@ def _default_catalog_behavior() -> dict[str, Any]:
 
 
 def _public_report_text(out: Path) -> str:
-    return (
-        (out / "report.json").read_text(encoding="utf-8")
-        + (out / "report.md").read_text(encoding="utf-8")
-        + (out / "score.json").read_text(encoding="utf-8")
+    return "".join(
+        (out / name).read_text(encoding="utf-8")
+        for name in (
+            "report.json",
+            "report.md",
+            "score.json",
+            "gap-summary.json",
+        )
     )
+
+
+def _pr_comment_body(out: Path) -> str:
+    return (out / "report.md").read_text(encoding="utf-8")
 
 
 def _fail_if_wpt_gen_runs(*args: Any, **kwargs: Any) -> None:
@@ -1576,9 +1584,7 @@ def test_score_only_writes_catalog_matches_without_spawning_wpt_gen(
     report = _load_json(out / "report.json")
     catalog = report["entries"][0]["catalog"]
     assert catalog["gap"] == {"matched": 1, "total": 1}
-    assert catalog["artifacts"] == [
-        "runs/corpus-example/rep-0/catalog_matches.json"
-    ]
+    assert catalog["artifacts"] == ["runs/corpus-example/rep-0/"]
 
 
 def test_fixture_keeps_audit_xml_checks_and_anchored_suggestions(
@@ -1613,6 +1619,7 @@ def test_public_reports_do_not_leak_catalog_answer_keys(
     sentinel_test = "tests/SENTINEL-test-file.html"
     sentinel_anchor = "SENTINEL-ANCHOR"
     sentinel_term = "SENTINELTERM"
+    sentinel_url = "https://SENTINEL.example.test/spec#section"
 
     (out / "wpt" / "tests").mkdir(parents=True)
     (out / "wpt" / sentinel_test).write_text("test", encoding="utf-8")
@@ -1634,6 +1641,7 @@ def test_public_reports_do_not_leak_catalog_answer_keys(
                 "terms": {"all": [sentinel_term]},
             }
         ],
+        spec_urls=[sentinel_url],
     )
     monkeypatch.setattr(subprocess, "run", _fail_if_wpt_gen_runs)
 
@@ -1646,8 +1654,12 @@ def test_public_reports_do_not_leak_catalog_answer_keys(
         sentinel_test,
         sentinel_anchor,
         sentinel_term,
+        sentinel_url,
+        "catalog_matches.json",
+        "judge_verdicts.json",
     ]:
         assert sentinel not in public
+        assert sentinel not in _pr_comment_body(out)
 
     artifact_text = (
         out / "runs" / "corpus-example" / "rep-0" / "catalog_matches.json"
@@ -1796,3 +1808,171 @@ def test_main_upload_requires_build_id(
 
     with pytest.raises(GapHarnessError, match="BUILD_ID"):
         gap_runner.main(_argv(manifest, out, "--score-only"))
+
+
+def test_public_reports_do_not_leak_raw_validation_text(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manifest = _write_manifest(tmp_path)
+    out = tmp_path / "out"
+    sentinel = "SENTINEL-RAW-VALIDATION"
+    _write_repeats(
+        out,
+        [
+            (
+                "corpus-example",
+                CORPUS_FEATURE,
+                [{"R1": "UNCOVERED", "R2": "COVERED"}],
+            )
+        ],
+    )
+    _write_catalog(
+        tmp_path / "catalogs",
+        [
+            {
+                "id": sentinel,
+                "behavior": "A sentence for a malformed catalog behavior.",
+                "status": "gap",
+                "anchors": ["anchor-r1"],
+                "terms": {"all": ["text"]},
+                sentinel: True,
+            }
+        ],
+    )
+    monkeypatch.setattr(subprocess, "run", _fail_if_wpt_gen_runs)
+
+    code = gap_runner.main(_argv(manifest, out, "--score-only"))
+
+    assert code == 1
+    report = _load_json(out / "report.json")
+    assert report["entries"][0]["catalog"]["validation"] == {
+        "ok": False,
+        "failures": 1,
+    }
+    assert "failed (1)" in _pr_comment_body(out)
+    for text in (_public_report_text(out), _pr_comment_body(out)):
+        assert sentinel not in text
+        assert "catalog_matches.json" not in text
+        assert "judge_verdicts.json" not in text
+
+
+def test_public_reports_do_not_leak_judge_evidence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manifest = _write_manifest(tmp_path)
+    out = tmp_path / "out"
+    _write_repeats(
+        out,
+        [
+            (
+                "corpus-example",
+                CORPUS_FEATURE,
+                [{"R1": "UNCOVERED", "R2": "COVERED"}],
+            )
+        ],
+    )
+    _write_catalog(tmp_path / "catalogs", [_judge_only_catalog_behavior()])
+    verdict = JudgeVerdict(
+        behavior_id="corpus-judge-only",
+        suggestion_id="R1:test",
+        matched=True,
+        evidence="SENTINEL-JUDGE-EVIDENCE",
+        reason="SENTINEL-JUDGE-REASON",
+        confidence="high",
+        judge_model="SENTINEL-JUDGE-MODEL",
+        prompt_version="SENTINEL-JUDGE-PROMPT",
+    )
+    monkeypatch.setattr(
+        gap_runner, "judge_behavior_matches", lambda **kwargs: ([verdict], 0)
+    )
+
+    code = gap_runner.main(
+        _argv(manifest, out, "--score-only", "--min-judged-recall", "1.0")
+    )
+
+    assert code == 0
+    private = (
+        out / "runs" / "corpus-example" / "rep-0" / "judge_verdicts.json"
+    ).read_text(encoding="utf-8")
+    for sentinel in [
+        "SENTINEL-JUDGE-EVIDENCE",
+        "SENTINEL-JUDGE-REASON",
+        "SENTINEL-JUDGE-MODEL",
+        "SENTINEL-JUDGE-PROMPT",
+    ]:
+        assert sentinel in private
+        assert sentinel not in _public_report_text(out)
+        assert sentinel not in _pr_comment_body(out)
+
+
+def test_score_only_uses_current_catalog_hash_for_judge_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manifest = _write_manifest(tmp_path)
+    out = tmp_path / "out"
+    _write_repeats(
+        out,
+        [
+            (
+                "corpus-example",
+                CORPUS_FEATURE,
+                [{"R1": "UNCOVERED", "R2": "COVERED"}],
+            )
+        ],
+    )
+    catalog_file = _write_catalog(
+        tmp_path / "catalogs", [_judge_only_catalog_behavior()]
+    )
+    stale_hash = "STALE-JUDGE-CACHE-HASH"
+    meta_path = out / "runs" / "corpus-example" / "rep-0" / "meta.json"
+    meta = _load_json(meta_path)
+    meta["provenance"] = {"catalog": {"sha256": stale_hash}}
+    _write_json(meta_path, meta)
+    seen: list[dict[str, Any]] = []
+
+    def record_judge(**kwargs: Any) -> tuple[list[JudgeVerdict], int]:
+        seen.append(kwargs)
+        return [], 0
+
+    monkeypatch.setattr(gap_runner, "judge_behavior_matches", record_judge)
+
+    code = gap_runner.main(_argv(manifest, out, "--score-only"))
+
+    assert code == 0
+    current_hash = hashlib.sha256(catalog_file.read_bytes()).hexdigest()
+    assert [call["catalog_content_sha256"] for call in seen] == [current_hash]
+    assert stale_hash not in _public_report_text(out)
+
+
+def test_score_only_judge_failures_are_gated_and_private(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manifest = _write_manifest(tmp_path)
+    out = tmp_path / "out"
+    _write_repeats(
+        out,
+        [
+            (
+                "corpus-example",
+                CORPUS_FEATURE,
+                [{"R1": "UNCOVERED", "R2": "COVERED"}],
+            )
+        ],
+    )
+    _write_catalog(tmp_path / "catalogs", [_judge_only_catalog_behavior()])
+    monkeypatch.setattr(
+        gap_runner, "judge_behavior_matches", lambda **kwargs: ([], 2)
+    )
+
+    code = gap_runner.main(_argv(manifest, out, "--score-only"))
+
+    assert code == 1
+    summary = _load_json(out / "gap-summary.json")
+    assert summary["status"] == "fail"
+    assert summary["mechanical_failures"] == 2
+    assert summary["judge_failures"] == 2
+    report = _load_json(out / "report.json")
+    assert report["entries"][0]["catalog"]["judge"]["failures"] == 2
+    for text in (_public_report_text(out), _pr_comment_body(out)):
+        assert "catalog_matches.json" not in text
+        assert "judge_verdicts.json" not in text
