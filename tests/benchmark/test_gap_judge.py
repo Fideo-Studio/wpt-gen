@@ -14,8 +14,10 @@
 
 """Tests for judge-only gap matching."""
 
+import asyncio
 import json
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -242,3 +244,68 @@ def test_judge_failure_is_reported(
     err = capsys.readouterr().err
     assert "judge failed for interface-members-exist" in err
     assert "boom" in err
+
+
+def test_judge_once_uses_passed_lightweight_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = _config()
+    seen: dict[str, str] = {}
+    tool: dict[str, Any] = {}
+
+    def fake_setup(loaded: Config, model: str) -> str:
+        seen["setup_model"] = model
+        return model
+
+    class FakeFunctionTool:
+        def __init__(self, func: Any) -> None:
+            tool["func"] = func
+
+    class FakeAgent:
+        def __init__(self, **kwargs: Any) -> None:
+            seen["agent_model"] = str(kwargs["model"])
+
+    class FakeSessionService:
+        async def create_session(self, **kwargs: Any) -> Any:
+            return SimpleNamespace(id="session")
+
+        async def delete_session(self, **kwargs: Any) -> None:
+            return None
+
+    class FakeRunner:
+        def __init__(self, **kwargs: Any) -> None:
+            return None
+
+        async def run_async(self, **kwargs: Any) -> Any:
+            tool["func"](True, "evidence", "reason", "high")
+            if False:
+                yield None
+
+        async def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(gap_judge, "setup_adk_environment", fake_setup)
+    monkeypatch.setattr(
+        gap_judge, "qualify_adk_model", lambda loaded, model: f"q/{model}"
+    )
+    monkeypatch.setattr(
+        gap_judge, "create_adk_model", lambda loaded, model: model
+    )
+    monkeypatch.setattr(gap_judge, "FunctionTool", FakeFunctionTool)
+    monkeypatch.setattr(gap_judge, "Agent", FakeAgent)
+    monkeypatch.setattr(gap_judge, "InMemorySessionService", FakeSessionService)
+    monkeypatch.setattr(gap_judge, "Runner", FakeRunner)
+
+    result = asyncio.run(
+        gap_judge._judge_once(
+            config=config,
+            model="gemini-light",
+            behavior=_catalog(tmp_path).behaviors[0],
+            suggestion=SuggestionRecord("R1", "a suggestion", []),
+            spec_quote="quote",
+        )
+    )
+
+    assert result["matched"] is True
+    assert seen["setup_model"] == "gemini-light"
+    assert seen["agent_model"] == "q/gemini-light"

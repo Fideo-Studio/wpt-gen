@@ -272,12 +272,9 @@ def resolve_judge_config_model(
     config: Path | None,
     provider: str | None,
 ) -> tuple[Config, str]:
-    """Resolve the config and model used for judge-only behaviors."""
+    """Resolve the config and lightweight model used for judge-only behaviors."""
     loaded = _load_gap_config(config, provider)
-    model = (
-        loaded.get_model_for_phase(WorkflowPhase.CONFORMANCE_EVALUATION)
-        or loaded.default_model
-    )
+    model = loaded.categories.get("lightweight") or loaded.default_model
     return loaded, model
 
 

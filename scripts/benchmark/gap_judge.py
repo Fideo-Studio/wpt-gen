@@ -40,7 +40,6 @@ from wptgen.agents.provider import (
     setup_adk_environment,
 )
 from wptgen.config import TEMPLATE_DIR, Config
-from wptgen.models import WorkflowPhase
 
 _jinja_env = Environment(loader=FileSystemLoader(TEMPLATE_DIR))
 
@@ -195,12 +194,9 @@ async def _judge_once(
     suggestion: SuggestionRecord,
     spec_quote: str,
 ) -> dict[str, Any]:
-    model_string = setup_adk_environment(
-        config, config.get_model_for_phase(WorkflowPhase.CONFORMANCE_EVALUATION)
+    model_string = qualify_adk_model(
+        config, setup_adk_environment(config, model)
     )
-    if not model_string:
-        model_string = model
-    model_string = qualify_adk_model(config, model_string)
 
     reported: list[dict[str, Any]] = []
 

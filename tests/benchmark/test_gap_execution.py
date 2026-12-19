@@ -774,7 +774,7 @@ def test_resolve_run_config_model_provider_follows_phase_mapping(
     )
 
 
-def test_resolve_judge_config_model_uses_conformance_evaluation_category(
+def test_resolve_judge_config_model_uses_lightweight_category(
     tmp_path: Path,
 ) -> None:
     config = _write_model_config(tmp_path)
@@ -783,7 +783,18 @@ def test_resolve_judge_config_model_uses_conformance_evaluation_category(
 
     assert isinstance(loaded, Config)
     assert loaded.provider == "gemini"
-    assert model == "gemini-reasoning"
+    assert model == "gemini-light"
+
+
+def test_resolve_judge_config_model_follows_provider_override(
+    tmp_path: Path,
+) -> None:
+    config = _write_model_config(tmp_path)
+
+    loaded, model = gap_runner.resolve_judge_config_model(config, "openai")
+
+    assert loaded.provider == "openai"
+    assert model == "openai-light"
 
 
 def test_main_runs_black_box_and_writes_reports(

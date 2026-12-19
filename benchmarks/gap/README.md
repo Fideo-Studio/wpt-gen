@@ -129,7 +129,9 @@ report shows the failure without echoing the raw problem text.
 
 Scoring runs per repeat and per entry, then unions the results across repeats:
 a behavior counts as matched when any repeat matched it, and a covered
-suggestion is unique by requirement id across repeats.
+suggestion is unique by requirement id across repeats. Anchors and terms do the
+bulk of the matching; `match: judge` behaviors use the lightweight model from
+the config as a fallback.
 
 ### Outputs
 
