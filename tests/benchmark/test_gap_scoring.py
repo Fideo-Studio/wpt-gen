@@ -417,3 +417,72 @@ def test_verdict_flip_rate_counts_absent_requirement_as_flip() -> None:
 
 def test_verdict_flip_rate_without_requirements_is_zero() -> None:
     assert score_verdict_flip_rate({}, set()) == 0.0
+
+
+def test_check_gap_quality_gates_passes_when_within_thresholds() -> None:
+    from benchmark.gap_scoring import (
+        GapQualityThresholds,
+        check_gap_quality_gates,
+    )
+
+    failures = check_gap_quality_gates(
+        mechanical_failures=0,
+        gap_recalls={"a": (2, 2), "b": (1, 1)},
+        thresholds=GapQualityThresholds(
+            min_gap_recall=1.0, max_mechanical_issues=0
+        ),
+    )
+
+    assert failures == []
+
+
+def test_check_gap_quality_gates_fails_worst_entry_and_aggregate() -> None:
+    from benchmark.gap_scoring import (
+        GapQualityThresholds,
+        check_gap_quality_gates,
+    )
+
+    failures = check_gap_quality_gates(
+        mechanical_failures=0,
+        gap_recalls={"a": (1, 2), "b": (2, 2)},
+        thresholds=GapQualityThresholds(min_gap_recall=1.0),
+    )
+
+    assert failures == [
+        "gap recall for a 0.5 (1/2) < 1.0",
+        "aggregate gap recall 0.75 (3/4) < 1.0",
+    ]
+
+
+def test_check_gap_quality_gates_reports_mechanical_failures() -> None:
+    from benchmark.gap_scoring import (
+        GapQualityThresholds,
+        check_gap_quality_gates,
+    )
+
+    failures = check_gap_quality_gates(
+        mechanical_failures=2,
+        gap_recalls={"a": (1, 1)},
+        thresholds=GapQualityThresholds(
+            min_gap_recall=1.0, max_mechanical_issues=0
+        ),
+    )
+
+    assert failures == ["mechanical failures 2 > 0"]
+
+
+def test_check_gap_quality_gates_default_only_gates_mechanical_failures() -> (
+    None
+):
+    from benchmark.gap_scoring import (
+        GapQualityThresholds,
+        check_gap_quality_gates,
+    )
+
+    failures = check_gap_quality_gates(
+        mechanical_failures=3,
+        gap_recalls={"a": (0, 2)},
+        thresholds=GapQualityThresholds(),
+    )
+
+    assert failures == ["mechanical failures 3 > 0"]
