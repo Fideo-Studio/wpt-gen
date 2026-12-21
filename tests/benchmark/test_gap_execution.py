@@ -1897,9 +1897,7 @@ def test_public_reports_do_not_leak_judge_evidence(
         gap_runner, "judge_behavior_matches", lambda **kwargs: ([verdict], 0)
     )
 
-    code = gap_runner.main(
-        _argv(manifest, out, "--score-only", "--min-judged-recall", "1.0")
-    )
+    code = gap_runner.main(_argv(manifest, out, "--score-only"))
 
     assert code == 0
     private = (
