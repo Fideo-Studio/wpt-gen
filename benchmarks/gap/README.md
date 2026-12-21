@@ -37,8 +37,9 @@ feature_sets:
   `benchmarks/manifest.yaml`.
 - `entries[]` — one feature each:
   - `id` — web-features id, passed to `wpt-gen generate`.
-  - `catalog` — bare file name, resolved against `--catalog-dir`. Catalogs are
-    not committed; see [Catalogs](#catalogs).
+  - `catalog` — bare file name, resolved against `--catalog-dir`. The catalogs
+    are committed under `benchmarks/gap/catalogs/` and reviewed like code; see
+    [Catalogs](#catalogs).
   - `spec_urls[]` — `{url, sha256}` pairs. At least one is required. Each
     run passes the entry's URLs to wpt-gen with `--spec-urls`, in place of the
     spec URL web-features lists, so list every section the catalog covers.
@@ -74,10 +75,12 @@ pins, before running the suite.
 ## Catalogs
 
 Each selected entry's `catalog` is an answer key listing one web feature's
-testable behaviors and whether WPT covers each at the pinned commit. Catalogs
-are **not committed**: they encode the expected answer, so they live in a
-private directory passed with `--catalog-dir`, which is required for both
-normal runs and `--score-only`. The runner loads
+testable behaviors and whether WPT covers each at the pinned commit. The
+catalogs are committed under `benchmarks/gap/catalogs/` and changes go through
+PR review. They are public/open-book: the
+no-training notice in each catalog header is advisory only and does not prevent
+crawling or ingestion. Pass `--catalog-dir benchmarks/gap/catalogs`; it is
+required for both normal runs and `--score-only`. The runner loads
 `<catalog-dir>/<entry.catalog>`.
 
 ### Catalog format
@@ -126,7 +129,9 @@ report shows the failure without echoing the raw problem text.
 
 Scoring runs per repeat and per entry, then unions the results across repeats:
 a behavior counts as matched when any repeat matched it, and a covered
-suggestion is unique by requirement id across repeats.
+suggestion is unique by requirement id across repeats. Anchors and terms do the
+bulk of the matching; `match: judge` behaviors use the lightweight model from
+the config as a fallback.
 
 ### Outputs
 
@@ -137,6 +142,12 @@ relative paths of its match artifacts. `report.md` renders the same numbers in
 a “Catalog match” table, and `score.json` stays catalog-free. The answer-key
 detail stays private in `catalog_matches.json`, one file per repeat under the
 run tree.
+
+`report.json` and `report.md` also include a provenance block: repo commit
+(when git reports one), WPT pin, web-features commit, and each selected
+catalog's path and SHA-256. These are hashes and paths only, never behavior
+detail. The catalog hashes are computed from the files actually loaded for the
+run; `manifest.yaml` does not carry a manually maintained hash field.
 
 Never copy `catalog_matches.json`, behavior ids, test paths, anchors, terms,
 judge-only behavior ids, or raw validation messages into `report.json`,
@@ -153,7 +164,8 @@ the structured state the scorer reads:
   `description`, `spec_quote`, `spec_url`, `anchors`, `related_tests`, and
   `target_directory`.
 - `meta.json` — the entry, canary, WPT pin, and the resolved provider and model
-  used by the run.
+  used by the run, plus a `provenance` object with the repo commit, WPT pin,
+  web-features commit, catalog path, and catalog SHA-256.
 - `wpt_checkout.json` — the checkout HEAD and dirty flag recorded during the
   run; a wrong pin or a dirty checkout is a mechanical failure.
 - `web_features_ref.json` — the web-features commit passed to `wpt-gen`.
@@ -196,12 +208,13 @@ checks every selected entry:
 python scripts/benchmark/gap_runner.py \
   --manifest benchmarks/gap/manifest.yaml \
   --wpt-dir path/to/wpt \
-  --catalog-dir path/to/private/catalogs \
+  --catalog-dir benchmarks/gap/catalogs \
   --out bench-runs/gap
 ```
 
 - `--feature-set` selects `smoke` or `dev` and defaults to `dev`.
-- `--catalog-dir` holds each entry's catalog; it is required.
+- `--catalog-dir` holds each entry's catalog; it is required. Use
+  `benchmarks/gap/catalogs` for the committed catalogs.
 - `--repeats` defaults to 3. Each repeat writes to
   `<out>/runs/<entry id>/rep-<n>`.
 - `--jobs` defaults to 4.

@@ -48,6 +48,14 @@ class GapScoreSummary:
     provider: str = ""
 
 
+@dataclass(frozen=True)
+class GapQualityThresholds:
+    """CI pass/fail bounds. None disables a check."""
+
+    min_gap_recall: float | None = None
+    max_mechanical_issues: int = 0
+
+
 class GapHarnessError(RuntimeError):
     """Raised when a gap run fails a mechanical check."""
 
@@ -234,3 +242,45 @@ def resolve_run_model_provider(run_dirs: list[Path]) -> tuple[str, str]:
         return "MIXED: " + ", ".join(sorted(values))
 
     return _collapse(models), _collapse(providers)
+
+
+def _recall(matched: int, total: int) -> float:
+    """Return recall as matched/total, or 1.0 when there is nothing to score."""
+    if total == 0:
+        return 1.0
+    return matched / total
+
+
+def check_gap_quality_gates(
+    *,
+    mechanical_failures: int,
+    gap_recalls: dict[str, tuple[int, int]],
+    thresholds: GapQualityThresholds,
+) -> list[str]:
+    """Return one message per breached threshold (empty = all pass)."""
+    failures: list[str] = []
+    if mechanical_failures > thresholds.max_mechanical_issues:
+        failures.append(
+            "mechanical failures "
+            f"{mechanical_failures} > {thresholds.max_mechanical_issues}"
+        )
+
+    if thresholds.min_gap_recall is not None:
+        total_matched = 0
+        total_count = 0
+        for entry_id, (matched, total) in sorted(gap_recalls.items()):
+            total_matched += matched
+            total_count += total
+            got = _recall(matched, total)
+            if got < thresholds.min_gap_recall:
+                failures.append(
+                    f"gap recall for {entry_id} {got:.4g} "
+                    f"({matched}/{total}) < {thresholds.min_gap_recall}"
+                )
+        aggregate = _recall(total_matched, total_count)
+        if aggregate < thresholds.min_gap_recall:
+            failures.append(
+                f"aggregate gap recall {aggregate:.4g} "
+                f"({total_matched}/{total_count}) < {thresholds.min_gap_recall}"
+            )
+    return failures

@@ -25,6 +25,29 @@ from benchmark.gap_matcher import CatalogScore
 from benchmark.gap_scoring import GapScoreSummary
 
 
+def provenance_section(
+    *,
+    repo_commit: str | None,
+    wpt_pin: str,
+    web_features_commit: str,
+    catalog_paths: dict[str, str],
+    catalog_hashes: dict[str, str | None],
+) -> dict[str, Any]:
+    """Build the public provenance block: paths and hashes, never behavior detail."""
+    return {
+        "repo_commit": repo_commit,
+        "wpt_pin": wpt_pin,
+        "web_features_commit": web_features_commit,
+        "catalogs": {
+            entry_id: {
+                "path": catalog_path,
+                "sha256": catalog_hashes.get(entry_id),
+            }
+            for entry_id, catalog_path in catalog_paths.items()
+        },
+    }
+
+
 def catalog_section(
     out: Path,
     score: CatalogScore | None,
@@ -56,6 +79,11 @@ def catalog_section(
                     "behaviors_total": score.covered.behaviors_total,
                 },
                 "untestable": {"total": score.untestable.total},
+                "judge": {
+                    "reviewed": score.judge_reviewed,
+                    "matched": score.judge_matched,
+                    "failures": score.judge_failures,
+                },
             }
         )
     return section
@@ -110,26 +138,73 @@ def build_report_markdown(report_json: dict[str, Any]) -> str:
     """Render the human-readable gap report, including flip-rate breakdowns."""
     summary: dict[str, Any] = report_json.get("summary", {})
     flips: dict[str, Any] = report_json.get("flip_rates", {})
+    provenance: dict[str, Any] = report_json.get("provenance") or {}
+    catalog_provenance: dict[str, Any] = provenance.get("catalogs") or {}
+    gates: dict[str, Any] = report_json.get("quality_gates") or {}
     lines = [
         "# Gap Analysis Report",
         "",
         (
             f"WPT pin: `{report_json.get('wpt_pin', 'n/a')}` · "
+            f"repo: `{provenance.get('repo_commit') or 'n/a'}` · "
+            f"web-features: `{provenance.get('web_features_commit') or 'n/a'}` · "
             f"repeats: {report_json.get('repeats', 'n/a')} · "
             f"model: {summary.get('model') or 'n/a'} · "
             f"provider: {summary.get('provider') or 'n/a'}"
         ),
         "",
-        "## Mechanical checks",
+        "## Provenance",
         "",
         (
-            f"Failures: {_format_int(summary.get('mechanical_failures'))}. "
-            "These gate the run."
+            "Repo commit: "
+            f"`{provenance.get('repo_commit') or 'n/a'}` · "
+            "web-features commit: "
+            f"`{provenance.get('web_features_commit') or 'n/a'}`"
         ),
         "",
     ]
+    if catalog_provenance:
+        lines.extend(["| catalog | path | sha256 |", "| --- | --- | --- |"])
+        for entry_id, info in sorted(catalog_provenance.items()):
+            lines.append(
+                f"| {entry_id} | `{info.get('path') or 'n/a'}` | "
+                f"`{info.get('sha256') or 'n/a'}` |"
+            )
+    else:
+        lines.append("No catalog provenance recorded.")
+    lines.extend(
+        [
+            "",
+            "## Mechanical checks",
+            "",
+            (
+                f"Failures: {_format_int(summary.get('mechanical_failures'))}. "
+                "These gate the run."
+            ),
+            "",
+        ]
+    )
     for name in report_json.get("mechanical_checks", []):
         lines.append(f"- `{name}`")
+    if gates:
+        lines.extend(["", "## Quality gates", ""])
+        thresholds = gates.get("thresholds") or {}
+        lines.extend(
+            [
+                (
+                    f"min_gap_recall: `{thresholds.get('min_gap_recall')}` · "
+                    "max_mechanical_issues: "
+                    f"`{thresholds.get('max_mechanical_issues')}`"
+                ),
+                "",
+            ]
+        )
+        failures = gates.get("failures") or []
+        if failures:
+            lines.append("Failures:")
+            lines.extend(f"- {failure}" for failure in failures)
+        else:
+            lines.append("No gate failures.")
     lines.extend(
         ["", "## Verdict flip rate", "", "Report only; never gated.", ""]
     )
@@ -150,18 +225,28 @@ def build_report_markdown(report_json: dict[str, Any]) -> str:
                 "",
                 (
                     "| entry | gaps | partial | covered suggestions "
-                    "| validation |"
+                    "| judge behaviors matched / pairs reviewed "
+                    "| judge failures | validation |"
                 ),
-                "| --- | ---: | ---: | ---: | --- |",
+                "| --- | ---: | ---: | ---: | ---: | ---: | --- |",
             ]
         )
         for entry in entries:
             catalog = entry.get("catalog") or {}
+            judge = catalog.get("judge") or {}
+            judge_ratio = "n/a"
+            if (
+                judge.get("reviewed") is not None
+                and judge.get("matched") is not None
+            ):
+                judge_ratio = f"{judge.get('matched')}/{judge.get('reviewed')}"
             cells = [
                 str(entry.get("id", "")),
                 _format_ratio(catalog.get("gap")),
                 _format_ratio(catalog.get("partial")),
                 _format_covered(catalog.get("covered")),
+                judge_ratio,
+                _format_int(judge.get("failures")),
                 _format_validation(catalog.get("validation")),
             ]
             lines.append("| " + " | ".join(cells) + " |")

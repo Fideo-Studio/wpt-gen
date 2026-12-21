@@ -23,6 +23,7 @@ on this path.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import random
@@ -32,7 +33,7 @@ import sys
 import time
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
@@ -51,8 +52,14 @@ from benchmark.gap_manifest import (  # noqa: E402
     load_gap_manifest,
     select_gap_entries,
 )
+from benchmark.gap_judge import (  # noqa: E402
+    judge_behavior_matches,
+    matched_judge_behavior_ids,
+    write_judge_verdicts,
+)
 from benchmark.gap_matcher import (  # noqa: E402
     CatalogScore,
+    SuggestionRecord,
     aggregate_catalog_scores,
     load_suggestions,
     match_catalog,
@@ -60,17 +67,23 @@ from benchmark.gap_matcher import (  # noqa: E402
     write_catalog_matches,
 )
 from benchmark.gap_payload import GapPayload  # noqa: E402
-from benchmark.gap_preflight import run_gap_preflight  # noqa: E402
+from benchmark.gap_preflight import (  # noqa: E402
+    _git_output,
+    run_gap_preflight,
+)
 from benchmark.gap_score_report import (  # noqa: E402
     build_report_markdown,
     catalog_section,
+    provenance_section,
     write_score,
 )
 from benchmark.gap_scoring import (  # noqa: E402
     MECHANICAL_CHECKS,
     UNMAPPED_SUGGESTIONS_KEY,
     GapHarnessError,
+    GapQualityThresholds,
     GapScoreSummary,
+    check_gap_quality_gates,
     check_run_mechanics,
     resolve_run_model_provider,
     summarize_flip_rates,
@@ -78,6 +91,7 @@ from benchmark.gap_scoring import (  # noqa: E402
 from benchmark.manifest import ManifestError  # noqa: E402
 from wptgen.config import (  # noqa: E402
     DEFAULT_CONFIG_PATH,
+    Config,
     load_config,
 )
 from wptgen.models import WorkflowPhase  # noqa: E402
@@ -87,6 +101,36 @@ MAX_RETRIES = 3
 BASE_BACKOFF_SECONDS = 5.0
 # One full suggestions-only run per dev pilot feature
 AUDIT_TIMEOUT_SECONDS = 600
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+@dataclass(frozen=True)
+class JudgeRepeatResult:
+    matched_behavior_ids: set[str]
+    reviewed: int
+    failures: int
+
+
+def catalog_sha256(path: Path) -> str:
+    """Hash a catalog's bytes for provenance, independent of its contents."""
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _catalog_display_path(path: Path) -> str:
+    """Show repo-relative catalog paths when possible, otherwise absolute."""
+    try:
+        return path.resolve().relative_to(_REPO_ROOT).as_posix()
+    except ValueError:
+        return path.as_posix()
+
+
+def repo_commit(repo_root: Path = _REPO_ROOT) -> str | None:
+    """Return the repo HEAD commit used in run/report provenance."""
+    try:
+        return _git_output(repo_root, "rev-parse", "HEAD").strip() or None
+    except GapHarnessError:
+        return None
 
 
 def assert_no_generation(run_dir: Path) -> None:
@@ -194,6 +238,17 @@ def _prepare_repeat_dir(rep_dir: Path) -> None:
     rep_dir.mkdir(parents=True)
 
 
+def _load_gap_config(config: Path | None, provider: str | None) -> Config:
+    """Load the config for metadata and judge-only scoring, without a key."""
+    return load_config(
+        config_path=(
+            str(config) if config is not None else DEFAULT_CONFIG_PATH
+        ),
+        provider_override=provider,
+        require_api_key=False,
+    )
+
+
 def resolve_run_config_model_provider(
     config: Path | None,
     provider: str | None,
@@ -205,18 +260,55 @@ def resolve_run_config_model_provider(
     ``Config.get_model_for_phase``. The API key is not required here because
     this only records run metadata.
     """
-    loaded = load_config(
-        config_path=(
-            str(config) if config is not None else DEFAULT_CONFIG_PATH
-        ),
-        provider_override=provider,
-        require_api_key=False,
-    )
+    loaded = _load_gap_config(config, provider)
     model = (
         loaded.get_model_for_phase(WorkflowPhase.COVERAGE_AUDIT)
         or loaded.default_model
     )
     return model, loaded.provider
+
+
+def resolve_judge_config_model(
+    config: Path | None,
+    provider: str | None,
+) -> tuple[Config, str]:
+    """Resolve the config and lightweight model used for judge-only behaviors."""
+    loaded = _load_gap_config(config, provider)
+    model = loaded.categories.get("lightweight") or loaded.default_model
+    return loaded, model
+
+
+def judge_repeat(
+    *,
+    rep_dir: Path,
+    catalog: Catalog,
+    suggestions: list[SuggestionRecord],
+    spec_quotes_by_requirement: dict[str, str],
+    config: Config,
+    model: str,
+    wpt_pin: str,
+    catalog_content_sha256: str,
+    canary: str,
+    cache_path: Path,
+) -> JudgeRepeatResult:
+    """Judge one repeat's suggestions and write its private verdicts."""
+    verdicts, failures = judge_behavior_matches(
+        catalog=catalog,
+        suggestions=suggestions,
+        spec_quotes_by_requirement=spec_quotes_by_requirement,
+        config=config,
+        model=model,
+        wpt_pin=wpt_pin,
+        catalog_content_sha256=catalog_content_sha256,
+        canary=canary,
+        cache_path=cache_path,
+    )
+    write_judge_verdicts(rep_dir, verdicts)
+    return JudgeRepeatResult(
+        matched_behavior_ids=matched_judge_behavior_ids(verdicts),
+        reviewed=len(verdicts),
+        failures=failures,
+    )
 
 
 def run_gap_audit(
@@ -229,6 +321,9 @@ def run_gap_audit(
     web_features_commit: str,
     config: Path | None = None,
     provider: str | None = None,
+    catalog_path: str,
+    catalog_sha256: str,
+    repo_commit: str | None,
 ) -> None:
     """Run one black-box coverage audit in a fresh state directory."""
     try:
@@ -288,6 +383,15 @@ def run_gap_audit(
                     "wpt_pin": pin,
                     "provider": resolved_provider,
                     "model": model,
+                    "provenance": {
+                        "repo_commit": repo_commit,
+                        "wpt_pin": pin,
+                        "web_features_commit": web_features_commit,
+                        "catalog": {
+                            "path": catalog_path,
+                            "sha256": catalog_sha256,
+                        },
+                    },
                 },
                 indent=2,
             )
@@ -476,6 +580,24 @@ def _build_parser() -> argparse.ArgumentParser:
             "recorded in run metadata."
         ),
     )
+    parser.add_argument(
+        "--min-gap-recall",
+        type=float,
+        default=None,
+        help="Fail when worst-entry or aggregate gap recall is below this.",
+    )
+    parser.add_argument(
+        "--max-mechanical-issues",
+        type=int,
+        default=0,
+        help="Fail when mechanical failures exceed this count.",
+    )
+    parser.add_argument(
+        "--judge-cache",
+        type=Path,
+        default=None,
+        help="Optional local cache directory for private judge verdicts.",
+    )
     return parser
 
 
@@ -491,6 +613,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     pin = manifest.wpt_upstream_commit
     canary = manifest.canary
     web_features_commit = manifest.web_features_commit
+    commit = repo_commit()
     selected = select_gap_entries(manifest, args.feature_set)
     repeats = args.repeats
     if args.score_only:
@@ -503,9 +626,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     mechanical_failures = 0
     catalogs: dict[str, Catalog] = {}
     catalog_problems: dict[str, list[str]] = {}
+    catalog_paths: dict[str, str] = {}
+    catalog_hashes: dict[str, str | None] = {}
     for entry in selected:
+        catalog_file = entry.catalog_path(args.catalog_dir)
+        catalog_paths[entry.id] = _catalog_display_path(catalog_file)
         try:
-            catalog = load_catalog(entry.catalog_path(args.catalog_dir))
+            catalog_hashes[entry.id] = catalog_sha256(catalog_file)
+        except OSError:
+            catalog_hashes[entry.id] = None
+        try:
+            catalog = load_catalog(catalog_file)
         except ManifestError as exc:
             catalog_problems[entry.id] = [str(exc)]
             mechanical_failures += 1
@@ -543,12 +674,19 @@ def main(argv: Sequence[str] | None = None) -> int:
                     web_features_commit=web_features_commit,
                     config=args.config,
                     provider=args.provider,
+                    catalog_path=catalog_paths[entry.id],
+                    catalog_sha256=catalog_hashes[entry.id] or "",
+                    repo_commit=commit,
                 )
                 for entry, _, rep_dir in tasks
             ]
             for future in as_completed(futures):
                 future.result()
 
+    judge_config, judge_model = resolve_judge_config_model(
+        args.config, args.provider
+    )
+    judge_cache_dir = args.judge_cache or (args.out / "judge-cache")
     repeats_by_entry: dict[str, dict[str, GapPayload]] = {}
     frozen_ids_by_entry: dict[str, set[str]] = {}
     catalog_scores: dict[str, list[CatalogScore]] = {}
@@ -573,13 +711,41 @@ def main(argv: Sequence[str] | None = None) -> int:
             suggestions = load_suggestions(rep_dir)
             matches = match_catalog(entry_catalog, suggestions)
             problems = catalog_problems.get(entry.id, [])
+            judge_matches: set[str] = set()
+            judge_reviewed = 0
+            judge_failures = 0
+            if any(behavior.judge_only for behavior in entry_catalog.behaviors):
+                judge_result = judge_repeat(
+                    rep_dir=rep_dir,
+                    catalog=entry_catalog,
+                    suggestions=suggestions,
+                    spec_quotes_by_requirement=payload[
+                        "spec_quotes_by_requirement"
+                    ],
+                    config=judge_config,
+                    model=judge_model,
+                    wpt_pin=pin,
+                    catalog_content_sha256=catalog_hashes.get(entry.id) or "",
+                    canary=canary,
+                    cache_path=judge_cache_dir / f"{entry.id}.json",
+                )
+                judge_matches = judge_result.matched_behavior_ids
+                judge_reviewed = judge_result.reviewed
+                judge_failures = judge_result.failures
+                mechanical_failures += judge_failures
+            score = score_catalog(
+                entry_catalog,
+                matches,
+                problems,
+                judge_matches=judge_matches,
+                judge_reviewed=judge_reviewed,
+            )
+            score.judge_failures = judge_failures
             artifact = write_catalog_matches(
                 rep_dir, entry_catalog, matches, problems
             )
             catalog_artifacts.setdefault(entry.id, []).append(artifact)
-            catalog_scores.setdefault(entry.id, []).append(
-                score_catalog(entry_catalog, matches, problems)
-            )
+            catalog_scores.setdefault(entry.id, []).append(score)
         except (GapHarnessError, OSError) as exc:
             mechanical_failures += 1
             sys.stderr.write(f"[warn] {entry.id} rep-{rep}: {exc}\n")
@@ -605,13 +771,41 @@ def main(argv: Sequence[str] | None = None) -> int:
         model=model,
         provider=provider,
     )
+    thresholds = GapQualityThresholds(
+        min_gap_recall=args.min_gap_recall,
+        max_mechanical_issues=args.max_mechanical_issues,
+    )
+    gap_recalls = {
+        entry.id: (
+            catalog_results[entry.id].gap.matched,
+            catalog_results[entry.id].gap.total,
+        )
+        for entry in selected
+        if entry.id in catalog_results
+    }
+    gate_failures = check_gap_quality_gates(
+        mechanical_failures=mechanical_failures,
+        gap_recalls=gap_recalls,
+        thresholds=thresholds,
+    )
     report_json: dict[str, Any] = {
         "summary": asdict(summary),
         "flip_rates": flip_report,
+        "provenance": provenance_section(
+            repo_commit=commit,
+            wpt_pin=pin,
+            web_features_commit=web_features_commit,
+            catalog_paths=catalog_paths,
+            catalog_hashes=catalog_hashes,
+        ),
         "wpt_pin": pin,
         "manifest": str(args.manifest),
         "repeats": repeats,
         "mechanical_checks": list(MECHANICAL_CHECKS),
+        "quality_gates": {
+            "thresholds": asdict(thresholds),
+            "failures": gate_failures,
+        },
         "entries": [
             {
                 "id": entry.id,
@@ -634,7 +828,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     report_md = build_report_markdown(report_json)
     (args.out / "report.md").write_text(report_md, encoding="utf-8")
 
-    return 1 if mechanical_failures > 0 else 0
+    for failure in gate_failures:
+        sys.stderr.write(f"[gate] {failure}\n")
+    return 1 if gate_failures else 0
 
 
 if __name__ == "__main__":

@@ -95,6 +95,10 @@ class CatalogScore:
     partial_matched_ids: set[str]
     covered_matched_ids: set[str]
     covered_suggestion_ids: set[str]
+    # judge_reviewed counts pairs; judge_matched counts behaviors.
+    judge_reviewed: int = 0
+    judge_matched: int = 0
+    judge_failures: int = 0
 
 
 def _dedupe(values: list[str]) -> list[str]:
@@ -266,6 +270,9 @@ def score_catalog(
     catalog: Catalog,
     matches: list[SuggestionMatch],
     validation_problems: list[str] | None = None,
+    *,
+    judge_matches: set[str] | None = None,
+    judge_reviewed: int = 0,
 ) -> CatalogScore:
     """Scores one repeat's matches against an entry's catalog.
 
@@ -276,6 +283,8 @@ def score_catalog(
     matched_ids = {
         behavior_id for match in matches for behavior_id in match.matched
     }
+    if judge_matches:
+        matched_ids |= set(judge_matches)
     gap_ids = _ids_with_status(catalog, "gap")
     partial_ids = _ids_with_status(catalog, "partial")
     covered_ids = _ids_with_status(catalog, "covered")
@@ -284,6 +293,8 @@ def score_catalog(
         for match in matches
         if set(match.matched) & covered_ids
     }
+    judge_only = judge_only_ids(catalog)
+    judged_matched = len(set(judge_only) & matched_ids)
     return CatalogScore(
         gap=MatchCount(len(gap_ids & matched_ids), len(gap_ids)),
         partial=MatchCount(len(partial_ids & matched_ids), len(partial_ids)),
@@ -293,12 +304,15 @@ def score_catalog(
             behaviors_total=len(covered_ids),
         ),
         untestable=TotalCount(len(_ids_with_status(catalog, "untestable"))),
-        judge_only=judge_only_ids(catalog),
+        judge_only=judge_only,
         validation_problems=list(validation_problems or []),
         gap_matched_ids=gap_ids & matched_ids,
         partial_matched_ids=partial_ids & matched_ids,
         covered_matched_ids=covered_ids & matched_ids,
         covered_suggestion_ids=covered_suggestions,
+        judge_reviewed=judge_reviewed,
+        judge_matched=judged_matched,
+        judge_failures=0,
     )
 
 
@@ -310,7 +324,8 @@ def aggregate_catalog_scores(
     A behavior counts as matched when any repeat matched it, and a covered
     suggestion is unique by requirement id across repeats. This matches the
     reference hand score's per-run behavior on a single-repeat run and keeps
-    the headline from falling as repeats are added.
+    the headline from falling as repeats are added. Judge review pair counts
+    are summed across repeats.
     """
     gap_ids: set[str] = set()
     partial_ids: set[str] = set()
@@ -326,6 +341,12 @@ def aggregate_catalog_scores(
             if problem not in validation_problems:
                 validation_problems.append(problem)
 
+    judge_only = judge_only_ids(catalog)
+    judge_failures = sum(score.judge_failures for score in scores)
+    judge_reviewed = sum(score.judge_reviewed for score in scores)
+    judged_matched = len(
+        set(judge_only) & (gap_ids | partial_ids | covered_ids)
+    )
     return CatalogScore(
         gap=MatchCount(len(gap_ids), len(_ids_with_status(catalog, "gap"))),
         partial=MatchCount(
@@ -337,10 +358,13 @@ def aggregate_catalog_scores(
             behaviors_total=len(_ids_with_status(catalog, "covered")),
         ),
         untestable=TotalCount(len(_ids_with_status(catalog, "untestable"))),
-        judge_only=judge_only_ids(catalog),
+        judge_only=judge_only,
         validation_problems=validation_problems,
         gap_matched_ids=gap_ids,
         partial_matched_ids=partial_ids,
         covered_matched_ids=covered_ids,
         covered_suggestion_ids=covered_suggestions,
+        judge_reviewed=judge_reviewed,
+        judge_matched=judged_matched,
+        judge_failures=judge_failures,
     )
