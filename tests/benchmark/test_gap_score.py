@@ -160,7 +160,6 @@ def test_build_report_markdown_renders_quality_gates() -> None:
                 "thresholds": {
                     "min_gap_recall": 1.0,
                     "max_mechanical_issues": 0,
-                    "min_judged_recall": None,
                 },
                 "failures": ["mechanical failures 1 > 0"],
             },

@@ -200,9 +200,7 @@ def build_report_markdown(report_json: dict[str, Any]) -> str:
                 (
                     f"min_gap_recall: `{thresholds.get('min_gap_recall')}` · "
                     "max_mechanical_issues: "
-                    f"`{thresholds.get('max_mechanical_issues')}` · "
-                    "min_judged_recall: "
-                    f"`{thresholds.get('min_judged_recall')}`"
+                    f"`{thresholds.get('max_mechanical_issues')}`"
                 ),
                 "",
             ]

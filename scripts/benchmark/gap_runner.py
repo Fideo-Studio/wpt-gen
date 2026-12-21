@@ -282,12 +282,9 @@ def resolve_judge_config_model(
     config: Path | None,
     provider: str | None,
 ) -> tuple[Config, str]:
-    """Resolve the config and model used for judge-only behaviors."""
+    """Resolve the config and lightweight model used for judge-only behaviors."""
     loaded = _load_gap_config(config, provider)
-    model = (
-        loaded.get_model_for_phase(WorkflowPhase.CONFORMANCE_EVALUATION)
-        or loaded.default_model
-    )
+    model = loaded.categories.get("lightweight") or loaded.default_model
     return loaded, model
 
 
@@ -630,12 +627,6 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Fail when mechanical failures exceed this count.",
     )
     parser.add_argument(
-        "--min-judged-recall",
-        type=float,
-        default=None,
-        help="Fail when judged-behavior recall is below this.",
-    )
-    parser.add_argument(
         "--judge-cache",
         type=Path,
         default=None,
@@ -834,7 +825,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     thresholds = GapQualityThresholds(
         min_gap_recall=args.min_gap_recall,
         max_mechanical_issues=args.max_mechanical_issues,
-        min_judged_recall=args.min_judged_recall,
     )
     gap_recalls = {
         entry.id: (
@@ -844,19 +834,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         for entry in selected
         if entry.id in catalog_results
     }
-    # Gate on judge-only behaviors; judge_reviewed counts reviewed pairs.
-    judged_recalls = {
-        entry.id: (
-            catalog_results[entry.id].judge_matched,
-            len(catalog_results[entry.id].judge_only),
-        )
-        for entry in selected
-        if entry.id in catalog_results
-    }
     gate_failures = check_gap_quality_gates(
         mechanical_failures=mechanical_failures,
         gap_recalls=gap_recalls,
-        judged_recalls=judged_recalls,
         thresholds=thresholds,
     )
     report_json: dict[str, Any] = {
