@@ -1283,7 +1283,7 @@ def _judge_only_catalog_behavior() -> dict[str, Any]:
     }
 
 
-def test_score_only_fails_on_judged_recall_threshold(
+def test_score_only_gap_recall_gate_counts_judge_only_matches(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     manifest = _write_manifest(tmp_path)
@@ -1307,19 +1307,19 @@ def test_score_only_fails_on_judged_recall_threshold(
     )
 
     code = gap_runner.main(
-        _argv(manifest, out, "--score-only", "--min-judged-recall", "1.0")
+        _argv(manifest, out, "--score-only", "--min-gap-recall", "1.0")
     )
 
     assert code == 1
     report = _load_json(out / "report.json")
-    assert report["quality_gates"]["thresholds"]["min_judged_recall"] == 1.0
+    assert report["quality_gates"]["thresholds"]["min_gap_recall"] == 1.0
     assert any(
-        "judged recall for corpus-example" in failure
+        "gap recall for corpus-example" in failure
         for failure in report["quality_gates"]["failures"]
     )
 
 
-def test_score_only_judged_recall_threshold_passes_with_verdict(
+def test_score_only_gap_recall_gate_passes_with_judge_verdict(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     manifest = _write_manifest(tmp_path)
@@ -1355,7 +1355,7 @@ def test_score_only_judged_recall_threshold_passes_with_verdict(
     )
 
     code = gap_runner.main(
-        _argv(manifest, out, "--score-only", "--min-judged-recall", "1.0")
+        _argv(manifest, out, "--score-only", "--min-gap-recall", "1.0")
     )
 
     assert code == 0

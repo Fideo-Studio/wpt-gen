@@ -54,7 +54,6 @@ class GapQualityThresholds:
 
     min_gap_recall: float | None = None
     max_mechanical_issues: int = 0
-    min_judged_recall: float | None = None
 
 
 class GapHarnessError(RuntimeError):
@@ -257,7 +256,6 @@ def check_gap_quality_gates(
     mechanical_failures: int,
     gap_recalls: dict[str, tuple[int, int]],
     thresholds: GapQualityThresholds,
-    judged_recalls: dict[str, tuple[int, int]] | None = None,
 ) -> list[str]:
     """Return one message per breached threshold (empty = all pass)."""
     failures: list[str] = []
@@ -285,13 +283,4 @@ def check_gap_quality_gates(
                 f"aggregate gap recall {aggregate:.4g} "
                 f"({total_matched}/{total_count}) < {thresholds.min_gap_recall}"
             )
-
-    if thresholds.min_judged_recall is not None and judged_recalls is not None:
-        for entry_id, (matched, total) in sorted(judged_recalls.items()):
-            got = _recall(matched, total)
-            if got < thresholds.min_judged_recall:
-                failures.append(
-                    f"judged recall for {entry_id} {got:.4g} "
-                    f"({matched}/{total}) < {thresholds.min_judged_recall}"
-                )
     return failures
