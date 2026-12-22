@@ -73,9 +73,9 @@ def test_no_other_copies_of_the_pin() -> None:
 def _clone_script(tmp_path: Path) -> str:
     """The read-wpt-pin and clone-wpt scripts, with substitutions applied.
 
-    Cloud Build applies `${_WPT_PIN}` and `${_MANIFEST}`, then rewrites `$$`
-    to `$`. The pin file is redirected into ``tmp_path`` so the steps can run
-    outside Cloud Build.
+    Cloud Build applies `${_WPT_PIN}`, `${_MANIFEST}`, and `${_GAP_MANIFEST}`,
+    then rewrites `$$` to `$`. The pin file is redirected into ``tmp_path`` so
+    the steps can run outside Cloud Build.
     """
     steps = _load(CLOUDBUILD_PATH)["steps"]
     ids = ("read-wpt-pin", "clone-wpt")
@@ -88,6 +88,7 @@ def _clone_script(tmp_path: Path) -> str:
         "\n".join(scripts)
         .replace("${_WPT_PIN}", "{wpt_pin}")
         .replace("${_MANIFEST}", str(substitutions["_MANIFEST"]))
+        .replace("${_GAP_MANIFEST}", str(substitutions["_GAP_MANIFEST"]))
         .replace("/workspace/wpt-pin", str(tmp_path / "wpt-pin"))
         .replace("$$", "$")
     )

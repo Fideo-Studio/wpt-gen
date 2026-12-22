@@ -42,20 +42,20 @@
 #                   commit; the harness then warns that HEAD differs from the
 #                   manifest.
 #
-# Gap suite shape is committed but inert by default: set `_SUITE=gap` only after
-# the private report bucket and IAM are provisioned and the trigger is
-# registered. An empty `_REPORT_BUCKET` keeps bundles local. There is no public
+# Both the evaluator and gap suites run on every build, with separate
+# substitution sets. Bundle uploads are gated by `_ARTIFACT_BUCKET`; an empty
+# value keeps bundles local and needs no cloud credentials. There is no public
 # report surface, CDN, custom domain, or crawler-header configuration.
 substitutions:
-  _SUITE: 'eval'
   _MANIFEST: 'benchmarks/manifest.yaml'
+  _GAP_MANIFEST: 'benchmarks/gap/manifest.yaml'
   _CATALOG_DIR: 'benchmarks/gap/catalogs'
   _GAP_SELECT: '--feature-set dev'
   _GAP_REPEATS: '3'
   _GAP_JOBS: '4'
   _GAP_MIN_RECALL: '1.0'
   _GAP_MAX_MECHANICAL: '0'
-  _REPORT_BUCKET: ''
+  _ARTIFACT_BUCKET: ''
   _PROVIDER: ''
   _JOBS: '16'
   _REPEATS: '8'
@@ -79,6 +79,11 @@ steps:
         fi
         if ! [[ "$${pin}" =~ ^[0-9a-f]{40}$$ ]]; then
           echo "Invalid wpt pin: '$${pin}' (expected a 40-character commit)" >&2
+          exit 1
+        fi
+        gap_pin=$$(sed -n 's/^wpt_upstream_commit: *//p' "${_GAP_MANIFEST}")
+        if [ "$${gap_pin}" != "$${pin}" ]; then
+          echo "WPT pin drift: ${_GAP_MANIFEST} ('$${gap_pin}') != ${_MANIFEST} ('$${pin}')" >&2
           exit 1
         fi
         echo "$${pin}" > /workspace/wpt-pin
@@ -116,10 +121,6 @@ steps:
       - -c
       - |
         set -uo pipefail
-        if [ "${_SUITE}" != "eval" ]; then
-          echo "Skipping evaluator suite (_SUITE=${_SUITE})"
-          exit 0
-        fi
         apt-get update && apt-get install -y --no-install-recommends git gh
         python -m pip install --upgrade pip
         pip install -e ".[dev]"
@@ -176,8 +177,8 @@ steps:
 
         exit "$${bench_status}"
 
-  # Gap suite mirrors the evaluator step but stays inert unless _SUITE=gap.
-  # The runner uploads the validated private bundle (when _REPORT_BUCKET is
+  # Gap suite mirrors the evaluator step and runs alongside it on every build.
+  # The runner uploads the validated private bundle (when _ARTIFACT_BUCKET is
   # configured) before it returns; only the aggregate report.md is commented.
   - id: run-gap-benchmark
     name: python:3.13-slim
@@ -197,10 +198,6 @@ steps:
       - -c
       - |
         set -uo pipefail
-        if [ "${_SUITE}" != "gap" ]; then
-          echo "Skipping gap suite (_SUITE=${_SUITE})"
-          exit 0
-        fi
         apt-get update && apt-get install -y --no-install-recommends git gh
         python -m pip install --upgrade pip
         pip install -e ".[dev]"
@@ -215,16 +212,22 @@ steps:
           read -r -a gap_select <<< "${_GAP_SELECT}"
           gap_args+=("$${gap_select[@]}")
         fi
+        if [ -n "${_GAP_REPEATS}" ]; then
+          gap_args+=(--repeats "${_GAP_REPEATS}")
+        fi
+        if [ -n "${_GAP_JOBS}" ]; then
+          gap_args+=(--jobs "${_GAP_JOBS}")
+        fi
         if [ -n "${_GAP_MIN_RECALL}" ]; then
           gap_args+=(--min-gap-recall "${_GAP_MIN_RECALL}")
         fi
         gap_args+=(--max-mechanical-issues "${_GAP_MAX_MECHANICAL}")
-        if [ -n "${_REPORT_BUCKET}" ]; then
-          gap_args+=(--report-bucket "${_REPORT_BUCKET}")
+        if [ -n "${_ARTIFACT_BUCKET}" ]; then
+          gap_args+=(--report-bucket "${_ARTIFACT_BUCKET}")
         fi
 
         python scripts/benchmark/gap_runner.py \
-          --manifest "${_MANIFEST}" \
+          --manifest "${_GAP_MANIFEST}" \
           --catalog-dir "${_CATALOG_DIR}" \
           --wpt-dir /workspace/wpt \
           --out /workspace/bench-runs/gap \

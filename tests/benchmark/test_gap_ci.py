@@ -36,18 +36,19 @@ def _script(step_id: str) -> str:
     return args[1]
 
 
-def test_gap_substitutions_are_wired_but_inert() -> None:
+def test_gap_substitutions_are_wired() -> None:
     substitutions = cast(dict[str, str], CONFIG["substitutions"])
 
-    assert substitutions["_SUITE"] == "eval"
+    assert "_SUITE" not in substitutions
     assert substitutions["_MANIFEST"] == "benchmarks/manifest.yaml"
+    assert substitutions["_GAP_MANIFEST"] == "benchmarks/gap/manifest.yaml"
     assert substitutions["_CATALOG_DIR"] == "benchmarks/gap/catalogs"
     assert substitutions["_GAP_SELECT"] == "--feature-set dev"
     assert substitutions["_GAP_REPEATS"] == "3"
     assert substitutions["_GAP_JOBS"] == "4"
     assert substitutions["_GAP_MIN_RECALL"] == "1.0"
     assert substitutions["_GAP_MAX_MECHANICAL"] == "0"
-    assert substitutions["_REPORT_BUCKET"] == ""
+    assert substitutions["_ARTIFACT_BUCKET"] == ""
     assert substitutions["_PR_NUMBER"] == ""
     assert substitutions["_WPT_PIN"] == ""
 
@@ -65,14 +66,21 @@ def test_read_wpt_pin_uses_configured_manifest() -> None:
     script = _script("read-wpt-pin")
 
     assert '"${_MANIFEST}"' in script
+    assert '"${_GAP_MANIFEST}"' in script
+    assert "WPT pin drift" in script
     assert "wpt_upstream_commit" in script
     assert "/workspace/wpt-pin" in script
     assert "/workspace/wpt-pin" in _script("clone-wpt")
 
 
-def test_evaluator_and_gap_steps_are_suite_gated() -> None:
-    assert 'if [ "${_SUITE}" != "eval" ]' in _script("run-benchmark")
-    assert 'if [ "${_SUITE}" != "gap" ]' in _script("run-gap-benchmark")
+def test_evaluator_and_gap_steps_run_on_every_build() -> None:
+    eval_script = _script("run-benchmark")
+    gap_script = _script("run-gap-benchmark")
+
+    assert "_SUITE" not in eval_script
+    assert "_SUITE" not in gap_script
+    assert "scripts/benchmark/run_benchmark.py" in eval_script
+    assert "scripts/benchmark/gap_runner.py" in gap_script
 
 
 def test_gap_step_wires_flags_and_private_upload_before_exit() -> None:
@@ -80,12 +88,14 @@ def test_gap_step_wires_flags_and_private_upload_before_exit() -> None:
 
     for needle in (
         "scripts/benchmark/gap_runner.py",
-        '--manifest "${_MANIFEST}"',
+        '--manifest "${_GAP_MANIFEST}"',
         '--catalog-dir "${_CATALOG_DIR}"',
         "--out /workspace/bench-runs/gap",
+        '--repeats "${_GAP_REPEATS}"',
+        '--jobs "${_GAP_JOBS}"',
         "--min-gap-recall",
         "--max-mechanical-issues",
-        '--report-bucket "${_REPORT_BUCKET}"',
+        '--report-bucket "${_ARTIFACT_BUCKET}"',
     ):
         assert needle in script
     assert script.index("--report-bucket") < script.index(
