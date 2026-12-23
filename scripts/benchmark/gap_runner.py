@@ -88,6 +88,7 @@ from benchmark.gap_scoring import (  # noqa: E402
     resolve_run_model_provider,
     summarize_flip_rates,
     summarize_gap_recalls,
+    summarize_repeat_gaps,
 )
 from benchmark.gap_upload import (  # noqa: E402
     create_gcs_upload_backend,
@@ -104,7 +105,6 @@ from wptgen.config import (  # noqa: E402
 from wptgen.models import WorkflowPhase  # noqa: E402
 from wptgen.phases.report_render import RequirementAudit  # noqa: E402
 
-REPORT_BUCKET_ENV_VARS = ("GAP_REPORT_BUCKET", "REPORT_BUCKET")
 REPORT_PR_ENV_VARS = ("GAP_PR_NUMBER", "PR_NUMBER")
 
 MAX_RETRIES = 3
@@ -555,20 +555,6 @@ def discover_gap_runs(
     return present, found
 
 
-def resolve_report_bucket(
-    cli_value: str | None, environ: Mapping[str, str] | None = None
-) -> str | None:
-    """Resolve the private report bucket from the CLI or environment."""
-    if cli_value:
-        return cli_value
-    env = os.environ if environ is None else environ
-    for name in REPORT_BUCKET_ENV_VARS:
-        value = env.get(name)
-        if value:
-            return value
-    return None
-
-
 def resolve_report_pr(environ: Mapping[str, str] | None = None) -> str | None:
     """Resolve the PR number recorded in private upload metadata."""
     env = os.environ if environ is None else environ
@@ -618,7 +604,10 @@ def _build_parser() -> argparse.ArgumentParser:
         "--min-gap-recall",
         type=float,
         default=None,
-        help="Fail when worst-entry or aggregate gap recall is below this.",
+        help=(
+            "Fail when worst-entry, aggregate, or lowest-repeat gap recall "
+            "is below this."
+        ),
     )
     parser.add_argument(
         "--max-mechanical-issues",
@@ -636,8 +625,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--report-bucket",
         default=None,
         help=(
-            "Private GCS bucket for full run bundles; overrides "
-            "GAP_REPORT_BUCKET and REPORT_BUCKET. Local runs stay on disk."
+            "Private GCS bucket for full run bundles. Local runs stay on disk."
         ),
     )
     return parser
@@ -651,7 +639,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.jobs < 1:
         raise GapHarnessError("--jobs must be at least 1")
 
-    report_bucket = resolve_report_bucket(args.report_bucket)
+    report_bucket = args.report_bucket
     build_id = os.environ.get("BUILD_ID")
     if report_bucket:
         parse_report_bucket(report_bucket)
@@ -742,6 +730,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     frozen_ids_by_entry: dict[str, set[str]] = {}
     catalog_scores: dict[str, list[CatalogScore]] = {}
     catalog_artifacts: dict[str, list[Path]] = {}
+    repeat_gap_ids: dict[str, dict[str, set[str] | None]] = {
+        entry.id: {f"rep-{rep}": None for rep in range(repeats)}
+        for entry in selected
+    }
     for entry, rep, rep_dir in tasks:
         try:
             payload, input_ids = load_repeat_inputs(rep_dir)
@@ -751,9 +743,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             continue
         frozen_ids_by_entry[entry.id] = input_ids
         repeats_by_entry.setdefault(entry.id, {})[f"rep-{rep}"] = payload
-        mechanical_failures += len(
-            check_run_mechanics(rep_dir, payload, input_ids, pin, canary)
-        )
+        issues = check_run_mechanics(rep_dir, payload, input_ids, pin, canary)
+        mechanical_failures += len(issues)
+        if any(issue.startswith("errored_run_is_error") for issue in issues):
+            continue
 
         entry_catalog = catalogs.get(entry.id)
         if entry_catalog is None:
@@ -792,6 +785,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 judge_reviewed=judge_reviewed,
             )
             score.judge_failures = judge_failures
+            repeat_gap_ids[entry.id][f"rep-{rep}"] = score.gap_matched_ids
             artifact = write_catalog_matches(
                 rep_dir, entry_catalog, matches, problems
             )
@@ -834,9 +828,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         for entry in selected
         if entry.id in catalog_results
     }
+    repeat_gaps = {
+        entry.id: summarize_repeat_gaps(
+            repeat_gap_ids[entry.id], catalog_results[entry.id].gap.total
+        )
+        for entry in selected
+        if entry.id in catalog_results
+    }
     gate_failures = check_gap_quality_gates(
         mechanical_failures=mechanical_failures,
         gap_recalls=gap_recalls,
+        repeat_gaps=repeat_gaps,
         thresholds=thresholds,
     )
     report_json: dict[str, Any] = {
@@ -866,6 +868,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     catalog_results.get(entry.id),
                     catalog_problems.get(entry.id, []),
                     catalog_artifacts.get(entry.id, []),
+                    repeat_gaps.get(entry.id),
                 ),
             }
             for entry in selected
@@ -901,15 +904,20 @@ def main(argv: Sequence[str] | None = None) -> int:
             raise GapHarnessError(
                 "bucket upload requires BUILD_ID and a repo commit"
             )
-        upload_bundle(
-            bundle_dir=args.out,
-            backend=create_gcs_upload_backend(report_bucket),
-            commit=commit,
-            build_id=build_id,
-            wpt_pin=pin,
-            status=status,
-            pr=resolve_report_pr(),
-        )
+        try:
+            upload_bundle(
+                bundle_dir=args.out,
+                backend=create_gcs_upload_backend(report_bucket),
+                commit=commit,
+                build_id=build_id,
+                wpt_pin=pin,
+                status=status,
+                pr=resolve_report_pr(),
+            )
+        except Exception as exc:
+            sys.stderr.write(f"[warn] bundle upload failed: {exc}\n")
+        else:
+            sys.stderr.write(f"[upload] {report_bucket}/{commit}/{build_id}/\n")
 
     for failure in gate_failures:
         sys.stderr.write(f"[gate] {failure}\n")

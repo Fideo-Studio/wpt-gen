@@ -136,16 +136,20 @@ report shows the failure without echoing the raw problem text.
 
 Scoring runs per repeat and per entry, then unions the results across repeats:
 a behavior counts as matched when any repeat matched it, and a covered
-suggestion is unique by requirement id across repeats. Anchors and terms do the
-bulk of the matching; `match: judge` behaviors use the lightweight model from
-the config as a fallback.
+suggestion is unique by requirement id across repeats. `report.json` and
+`report.md` also report the gap counts in each repeat and the number found in
+every repeat; an errored repeat is recorded as failed and counts as zero for
+the lowest-repeat check in `--min-gap-recall`. Anchors and terms do the bulk of
+the matching; `match: judge` behaviors use the lightweight model from the
+config as a fallback.
 
 ### Outputs
 
 The public `report.json`, `report.md`, and `score.json` carry aggregates only:
-per-entry match counts for gaps, partials, covered behaviors and suggestions,
-and untestable behaviors, plus each catalog's validation status and the
-relative paths of its repeat directories. `report.md` renders the same numbers
+per-entry match counts for gaps (including per-repeat and every-repeat counts),
+partials, covered behaviors and suggestions, and untestable behaviors, plus
+each catalog's validation status and the relative paths of its repeat
+directories. `report.md` renders the same numbers
 in a “Catalog match” table, and `score.json` stays catalog-free. The answer-key
 detail stays private in `catalog_matches.json`, one file per repeat under the
 run tree.

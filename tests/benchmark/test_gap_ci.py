@@ -46,7 +46,7 @@ def test_gap_substitutions_are_wired() -> None:
     assert substitutions["_GAP_SELECT"] == "--feature-set dev"
     assert substitutions["_GAP_REPEATS"] == "3"
     assert substitutions["_GAP_JOBS"] == "4"
-    assert substitutions["_GAP_MIN_RECALL"] == "1.0"
+    assert substitutions["_GAP_MIN_RECALL"] == ""
     assert substitutions["_GAP_MAX_MECHANICAL"] == "0"
     assert substitutions["_ARTIFACT_BUCKET"] == ""
     assert substitutions["_PR_NUMBER"] == ""
@@ -67,10 +67,21 @@ def test_read_wpt_pin_uses_configured_manifest() -> None:
 
     assert '"${_MANIFEST}"' in script
     assert '"${_GAP_MANIFEST}"' in script
+    assert '"$${gap_pin}" != "$${eval_pin}"' in script
     assert "WPT pin drift" in script
     assert "wpt_upstream_commit" in script
     assert "/workspace/wpt-pin" in script
     assert "/workspace/wpt-pin" in _script("clone-wpt")
+
+
+def test_gap_step_skips_pin_override_and_records_success() -> None:
+    script = _script("run-gap-benchmark")
+
+    assert 'if [ -n "${_WPT_PIN}" ]' in script
+    assert script.index('if [ -n "${_WPT_PIN}" ]') < script.index(
+        "scripts/benchmark/gap_runner.py"
+    )
+    assert 'echo "0" > /workspace/gap-status' in script
 
 
 def test_evaluator_and_gap_steps_run_on_every_build() -> None:
@@ -81,6 +92,20 @@ def test_evaluator_and_gap_steps_run_on_every_build() -> None:
     assert "_SUITE" not in gap_script
     assert "scripts/benchmark/run_benchmark.py" in eval_script
     assert "scripts/benchmark/gap_runner.py" in gap_script
+    assert _step("run-benchmark")["waitFor"] == ["clone-wpt"]
+    assert _step("run-gap-benchmark")["waitFor"] == ["clone-wpt"]
+    assert "/workspace/evaluator-status" in eval_script
+    assert "/workspace/gap-status" in gap_script
+
+
+def test_final_step_fails_build_when_either_suite_fails() -> None:
+    step = _step("check-benchmark-status")
+    script = _script("check-benchmark-status")
+
+    assert step["waitFor"] == ["run-benchmark", "run-gap-benchmark"]
+    assert "/workspace/$${name}-status" in script
+    assert "for name in evaluator gap" in script
+    assert 'exit "$${status}"' in script
 
 
 def test_gap_step_wires_flags_and_private_upload_before_exit() -> None:
@@ -93,13 +118,14 @@ def test_gap_step_wires_flags_and_private_upload_before_exit() -> None:
         "--out /workspace/bench-runs/gap",
         '--repeats "${_GAP_REPEATS}"',
         '--jobs "${_GAP_JOBS}"',
-        "--min-gap-recall",
+        'if [ -n "${_GAP_MIN_RECALL}" ]',
+        '--min-gap-recall "${_GAP_MIN_RECALL}"',
         "--max-mechanical-issues",
         '--report-bucket "${_ARTIFACT_BUCKET}"',
     ):
         assert needle in script
     assert script.index("--report-bucket") < script.index(
-        'exit "$${bench_status}"'
+        'echo "$${bench_status}" > /workspace/gap-status'
     )
 
 

@@ -131,3 +131,18 @@ def test_cloudbuild_rejects_a_malformed_pin_override(tmp_path: Path) -> None:
     assert result.returncode == 1
     assert "Invalid wpt pin" in result.stderr
     assert not (tmp_path / "git.log").exists()
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
+def test_cloudbuild_allows_pin_override_without_drift_failure(
+    tmp_path: Path,
+) -> None:
+    override = "0" * 40
+    result = _run_clone(tmp_path, wpt_pin=override)
+
+    assert result.returncode == 0, result.stderr
+    assert "WPT pin drift" not in result.stderr
+    assert (
+        f"-C /workspace/wpt checkout {override}"
+        in (tmp_path / "git.log").read_text()
+    )

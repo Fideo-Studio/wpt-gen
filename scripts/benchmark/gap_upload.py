@@ -259,9 +259,7 @@ class GCSBucketBackend:
     ) -> None:
         blob = self.bucket.blob(name)
         blob.metadata = dict(metadata)
-        blob.upload_from_filename(
-            str(source), content_type=content_type, prepend=False
-        )
+        blob.upload_from_filename(str(source), content_type=content_type)
 
 
 def create_gcs_upload_backend(report_bucket: str) -> GCSBucketBackend:

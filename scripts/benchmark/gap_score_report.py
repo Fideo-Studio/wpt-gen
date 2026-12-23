@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any
 
 from benchmark.gap_matcher import CatalogScore
-from benchmark.gap_scoring import GapScoreSummary
+from benchmark.gap_scoring import GapScoreSummary, RepeatGapCounts
 
 
 def provenance_section(
@@ -53,6 +53,7 @@ def catalog_section(
     score: CatalogScore | None,
     problems: list[str],
     artifacts: list[Path],
+    repeat_gaps: RepeatGapCounts | None = None,
 ) -> dict[str, Any]:
     """The public report's catalog aggregates, never ids or raw problems."""
     section: dict[str, Any] = {
@@ -92,6 +93,12 @@ def catalog_section(
                 },
             }
         )
+        if repeat_gaps is not None:
+            section["repeat_gaps"] = {
+                "per_repeat": list(repeat_gaps.per_repeat),
+                "every_repeat": repeat_gaps.every_repeat,
+                "total": repeat_gaps.total,
+            }
     return section
 
 
@@ -131,6 +138,33 @@ def _format_validation(value: Any) -> str:
     if value.get("ok"):
         return "ok"
     return f"failed ({value.get('failures', 0)})"
+
+
+def _format_repeat_gaps(value: Any) -> str:
+    """Format per-repeat gap counts, marking errored repeats as failed."""
+    if not isinstance(value, dict):
+        return "n/a"
+    total = value.get("total")
+    parts: list[str] = []
+    for count in value.get("per_repeat") or []:
+        if count is None:
+            parts.append("failed")
+        elif total is not None:
+            parts.append(f"{count}/{total}")
+        else:
+            parts.append(str(count))
+    return ", ".join(parts) or "n/a"
+
+
+def _format_every_repeat(value: Any) -> str:
+    """Format the count of gaps found in every repeat."""
+    if not isinstance(value, dict):
+        return "n/a"
+    every = value.get("every_repeat")
+    total = value.get("total")
+    if every is None:
+        return "n/a"
+    return f"{every}/{total}" if total is not None else str(every)
 
 
 def write_score(out_dir: Path, summary: GapScoreSummary) -> None:
@@ -230,11 +264,12 @@ def build_report_markdown(report_json: dict[str, Any]) -> str:
                 "## Catalog match",
                 "",
                 (
-                    "| entry | gaps | partial | covered suggestions "
+                    "| entry | gaps | gaps per repeat | gaps in every repeat "
+                    "| partial | covered suggestions "
                     "| judge behaviors matched / pairs reviewed "
                     "| judge failures | validation |"
                 ),
-                "| --- | ---: | ---: | ---: | ---: | ---: | --- |",
+                "| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | --- |",
             ]
         )
         for entry in entries:
@@ -249,6 +284,8 @@ def build_report_markdown(report_json: dict[str, Any]) -> str:
             cells = [
                 str(entry.get("id", "")),
                 _format_ratio(catalog.get("gap")),
+                _format_repeat_gaps(catalog.get("repeat_gaps")),
+                _format_every_repeat(catalog.get("repeat_gaps")),
                 _format_ratio(catalog.get("partial")),
                 _format_covered(catalog.get("covered")),
                 judge_ratio,

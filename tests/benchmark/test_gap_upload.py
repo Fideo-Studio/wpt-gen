@@ -19,8 +19,10 @@ import json
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
+from unittest.mock import create_autospec
 
 import pytest
+from google.cloud import storage  # type: ignore[import-untyped]
 
 from benchmark.gap_upload import (
     BUNDLE_HASH_EXCLUDES,
@@ -294,25 +296,9 @@ def test_gcs_bucket_backend_uploads_without_public_acl(
     source = tmp_path / "report.json"
     source.write_text("{}\n", encoding="utf-8")
 
-    class FakeBlob:
-        def __init__(self, name: str) -> None:
-            self.name = name
-            self.metadata: dict[str, str] = {}
-            self.upload_kwargs: dict[str, Any] = {}
-
-        def upload_from_filename(self, filename: str, **kwargs: Any) -> None:
-            self.upload_kwargs = {"filename": filename, **kwargs}
-
-    class FakeBucket:
-        def __init__(self) -> None:
-            self.blobs: dict[str, FakeBlob] = {}
-
-        def blob(self, name: str) -> FakeBlob:
-            blob = FakeBlob(name)
-            self.blobs[name] = blob
-            return blob
-
-    bucket = FakeBucket()
+    blob = create_autospec(storage.Blob, instance=True)
+    bucket = create_autospec(storage.Bucket, instance=True)
+    bucket.blob.return_value = blob
     backend = GCSBucketBackend(bucket)
     metadata = {"sha256": "digest", "status": "pass"}
 
@@ -323,11 +309,8 @@ def test_gcs_bucket_backend_uploads_without_public_acl(
         metadata=metadata,
     )
 
-    blob = bucket.blobs["commit/build/report.json"]
+    bucket.blob.assert_called_once_with("commit/build/report.json")
     assert blob.metadata == metadata
-    assert blob.upload_kwargs == {
-        "filename": str(source),
-        "content_type": "application/json",
-        "prepend": False,
-    }
-    assert "acl" not in blob.upload_kwargs
+    blob.upload_from_filename.assert_called_once_with(
+        str(source), content_type="application/json"
+    )

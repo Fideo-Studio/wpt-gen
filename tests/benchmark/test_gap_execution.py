@@ -1413,6 +1413,114 @@ def test_score_only_gap_recall_gate_passes_with_judge_verdict(
     }
 
 
+def test_score_only_reports_and_gates_lowest_repeat_gap_recall(
+    tmp_path: Path,
+) -> None:
+    manifest = _write_manifest(tmp_path)
+    out = tmp_path / "out"
+    _write_catalog(
+        tmp_path / "catalogs",
+        [
+            _default_catalog_behavior(),
+            {
+                "id": "corpus-other-gap",
+                "behavior": "Another corpus gap behavior.",
+                "status": "gap",
+                "anchors": ["anchor-r2"],
+                "terms": {"all": ["text"]},
+            },
+        ],
+    )
+    statuses = {"R1": "UNCOVERED", "R2": "UNCOVERED"}
+    _write_repeat(
+        out / "runs" / "corpus-example" / "rep-0",
+        CORPUS_FEATURE,
+        statuses,
+        "variant-0",
+    )
+    _write_repeat(
+        out / "runs" / "corpus-example" / "rep-1",
+        CORPUS_FEATURE,
+        statuses,
+        "variant-1",
+        anchors_by_requirement={
+            "R1": ["anchor-r1"],
+            "R2": ["anchor-unrelated"],
+        },
+    )
+    _write_repeat(
+        out / "runs" / "corpus-example" / "rep-2",
+        CORPUS_FEATURE,
+        statuses,
+        "variant-2",
+    )
+
+    code = gap_runner.main(
+        _argv(
+            manifest,
+            out,
+            "--repeats",
+            "3",
+            "--score-only",
+            "--min-gap-recall",
+            "1.0",
+        )
+    )
+
+    assert code == 1
+    report = _load_json(out / "report.json")
+    catalog = report["entries"][0]["catalog"]
+    assert catalog["gap"] == {"matched": 2, "total": 2}
+    assert catalog["repeat_gaps"] == {
+        "per_repeat": [2, 1, 2],
+        "every_repeat": 1,
+        "total": 2,
+    }
+    assert "2/2, 1/2, 2/2 | 1/2" in (out / "report.md").read_text()
+    assert report["quality_gates"]["failures"] == [
+        "lowest repeat gap recall for corpus-example 0.5 (1/2) < 1.0"
+    ]
+
+
+def test_score_only_counts_errored_repeat_as_failed(tmp_path: Path) -> None:
+    manifest = _write_manifest(tmp_path)
+    out = tmp_path / "out"
+    statuses = {"R1": "UNCOVERED", "R2": "COVERED"}
+    _write_repeats(
+        out, [("corpus-example", CORPUS_FEATURE, [statuses, statuses])]
+    )
+    _write_json(
+        out / "runs" / "corpus-example" / "rep-1" / "error.json",
+        {"failed": True, "error": "boom"},
+    )
+
+    code = gap_runner.main(
+        _argv(
+            manifest,
+            out,
+            "--repeats",
+            "2",
+            "--score-only",
+            "--min-gap-recall",
+            "1.0",
+        )
+    )
+
+    assert code == 1
+    report = _load_json(out / "report.json")
+    catalog = report["entries"][0]["catalog"]
+    assert catalog["gap"] == {"matched": 1, "total": 1}
+    assert catalog["repeat_gaps"] == {
+        "per_repeat": [1, None],
+        "every_repeat": 0,
+        "total": 1,
+    }
+    assert "1/1, failed | 0/1" in (out / "report.md").read_text()
+    assert "lowest repeat gap recall for corpus-example 0 (0/1) < 1.0" in (
+        report["quality_gates"]["failures"]
+    )
+
+
 def test_score_only_reports_passed_quality_gates(tmp_path: Path) -> None:
     manifest = _write_manifest(tmp_path)
     out = tmp_path / "out"
@@ -1682,26 +1790,6 @@ def test_public_reports_do_not_leak_catalog_answer_keys(
     )
 
 
-def test_resolve_report_bucket_prefers_cli_then_env() -> None:
-    env = {
-        "GAP_REPORT_BUCKET": "gs://gap-reports",
-        "REPORT_BUCKET": "gs://generic-reports",
-    }
-
-    assert (
-        gap_runner.resolve_report_bucket("gs://cli-reports", env)
-        == "gs://cli-reports"
-    )
-    assert gap_runner.resolve_report_bucket(None, env) == "gs://gap-reports"
-    assert (
-        gap_runner.resolve_report_bucket(
-            None, {"REPORT_BUCKET": "gs://generic-reports"}
-        )
-        == "gs://generic-reports"
-    )
-    assert gap_runner.resolve_report_bucket(None, {}) is None
-
-
 def test_resolve_report_pr_prefers_namespaced_env() -> None:
     assert (
         gap_runner.resolve_report_pr({"GAP_PR_NUMBER": "7", "PR_NUMBER": "42"})
@@ -1726,8 +1814,6 @@ def test_main_without_report_bucket_keeps_bundle_local(
             )
         ],
     )
-    monkeypatch.delenv("GAP_REPORT_BUCKET", raising=False)
-    monkeypatch.delenv("REPORT_BUCKET", raising=False)
     monkeypatch.setattr(
         gap_runner,
         "create_gcs_upload_backend",
@@ -1741,7 +1827,9 @@ def test_main_without_report_bucket_keeps_bundle_local(
 
 
 def test_main_uploads_bundle_when_report_bucket_configured(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     manifest = _write_manifest(tmp_path)
     out = tmp_path / "out"
@@ -1755,7 +1843,6 @@ def test_main_uploads_bundle_when_report_bucket_configured(
             )
         ],
     )
-    monkeypatch.setenv("GAP_REPORT_BUCKET", "gs://env-reports")
     monkeypatch.setenv("BUILD_ID", "build-789")
     monkeypatch.setenv("PR_NUMBER", "42")
     backend = _RecordingUploadBackend()
@@ -1797,6 +1884,55 @@ def test_main_uploads_bundle_when_report_bucket_configured(
             "wpt_pin": PIN,
             "status": "pass",
         }
+    assert (
+        f"[upload] gs://cli-reports/{TEST_REPO_COMMIT}/build-789/\n"
+        in capsys.readouterr().err
+    )
+
+
+def test_main_upload_failure_does_not_fail_passing_run(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    manifest = _write_manifest(tmp_path)
+    out = tmp_path / "out"
+    _write_repeats(
+        out,
+        [
+            (
+                "corpus-example",
+                CORPUS_FEATURE,
+                [{"R1": "UNCOVERED", "R2": "COVERED"}],
+            )
+        ],
+    )
+    monkeypatch.setenv("BUILD_ID", "build-789")
+
+    def failing_backend(_: str) -> _RecordingUploadBackend:
+        raise RuntimeError("upload boom")
+
+    monkeypatch.setattr(
+        gap_runner, "create_gcs_upload_backend", failing_backend
+    )
+
+    code = gap_runner.main(
+        _argv(
+            manifest,
+            out,
+            "--score-only",
+            "--report-bucket",
+            "gs://private-reports",
+        )
+    )
+
+    assert code == 0
+    assert (
+        "[warn] bundle upload failed: upload boom\n" in capsys.readouterr().err
+    )
+    assert (
+        json.loads((out / "gap-summary.json").read_text())["status"] == "pass"
+    )
 
 
 def test_main_upload_requires_build_id(
@@ -1814,11 +1950,18 @@ def test_main_upload_requires_build_id(
             )
         ],
     )
-    monkeypatch.setenv("GAP_REPORT_BUCKET", "gs://private-reports")
     monkeypatch.delenv("BUILD_ID", raising=False)
 
     with pytest.raises(GapHarnessError, match="BUILD_ID"):
-        gap_runner.main(_argv(manifest, out, "--score-only"))
+        gap_runner.main(
+            _argv(
+                manifest,
+                out,
+                "--score-only",
+                "--report-bucket",
+                "gs://private-reports",
+            )
+        )
 
 
 def test_public_reports_do_not_leak_raw_validation_text(

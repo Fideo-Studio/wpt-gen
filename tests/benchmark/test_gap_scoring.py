@@ -434,6 +434,30 @@ def test_summarize_gap_recalls_without_entries_is_perfect() -> None:
     assert summarize_gap_recalls({}) == {"worst": 1.0, "aggregate": 1.0}
 
 
+def test_summarize_repeat_gaps_counts_every_repeat_and_failures() -> None:
+    from benchmark.gap_scoring import summarize_repeat_gaps
+
+    counts = summarize_repeat_gaps(
+        {"rep-0": {"a", "b"}, "rep-1": {"b", "c"}, "rep-2": None}, 3
+    )
+
+    assert counts.per_repeat == (2, 2, None)
+    assert counts.every_repeat == 0
+    assert counts.total == 3
+
+
+def test_summarize_repeat_gaps_intersects_all_repeats() -> None:
+    from benchmark.gap_scoring import summarize_repeat_gaps
+
+    counts = summarize_repeat_gaps(
+        {"rep-0": {"a", "b"}, "rep-1": {"b", "c"}, "rep-2": {"b", "d"}}, 4
+    )
+
+    assert counts.per_repeat == (2, 2, 2)
+    assert counts.every_repeat == 1
+    assert counts.total == 4
+
+
 def test_check_gap_quality_gates_passes_when_within_thresholds() -> None:
     from benchmark.gap_scoring import (
         GapQualityThresholds,
@@ -467,6 +491,44 @@ def test_check_gap_quality_gates_fails_worst_entry_and_aggregate() -> None:
         "gap recall for a 0.5 (1/2) < 1.0",
         "aggregate gap recall 0.75 (3/4) < 1.0",
     ]
+
+
+def test_check_gap_quality_gates_fails_lowest_repeat() -> None:
+    from benchmark.gap_scoring import (
+        GapQualityThresholds,
+        RepeatGapCounts,
+        check_gap_quality_gates,
+    )
+
+    failures = check_gap_quality_gates(
+        mechanical_failures=0,
+        gap_recalls={"a": (2, 2)},
+        repeat_gaps={
+            "a": RepeatGapCounts(per_repeat=(2, 1, 2), every_repeat=1, total=2)
+        },
+        thresholds=GapQualityThresholds(min_gap_recall=1.0),
+    )
+
+    assert failures == ["lowest repeat gap recall for a 0.5 (1/2) < 1.0"]
+
+
+def test_check_gap_quality_gates_fails_errored_repeat() -> None:
+    from benchmark.gap_scoring import (
+        GapQualityThresholds,
+        RepeatGapCounts,
+        check_gap_quality_gates,
+    )
+
+    failures = check_gap_quality_gates(
+        mechanical_failures=0,
+        gap_recalls={"a": (2, 2)},
+        repeat_gaps={
+            "a": RepeatGapCounts(per_repeat=(2, None), every_repeat=0, total=2)
+        },
+        thresholds=GapQualityThresholds(min_gap_recall=1.0),
+    )
+
+    assert failures == ["lowest repeat gap recall for a 0 (0/2) < 1.0"]
 
 
 def test_check_gap_quality_gates_reports_mechanical_failures() -> None:

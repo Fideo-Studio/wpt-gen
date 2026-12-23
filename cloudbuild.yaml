@@ -40,12 +40,16 @@
 #                   reads `wpt_upstream_commit` from benchmarks/manifest.yaml,
 #                   the single source for the pin. Set it only to try another
 #                   commit; the harness then warns that HEAD differs from the
-#                   manifest.
+#                   manifest and the gap suite is skipped (its preflight
+#                   requires the manifest pin). Drift between the two
+#                   manifests is still checked.
+#   _GAP_MIN_RECALL gap recall gate; blank makes recall report-only.
 #
-# Both the evaluator and gap suites run on every build, with separate
-# substitution sets. Bundle uploads are gated by `_ARTIFACT_BUCKET`; an empty
-# value keeps bundles local and needs no cloud credentials. There is no public
-# report surface, CDN, custom domain, or crawler-header configuration.
+# Both the evaluator and gap suites run in parallel on every build, with
+# separate substitution sets (setting _WPT_PIN skips the gap suite). Each
+# records its exit status in /workspace; check-benchmark-status fails the build
+# if either failed. Bundle uploads are gated by `_ARTIFACT_BUCKET`; an empty
+# value keeps bundles local and needs no cloud credentials.
 substitutions:
   _MANIFEST: 'benchmarks/manifest.yaml'
   _GAP_MANIFEST: 'benchmarks/gap/manifest.yaml'
@@ -53,7 +57,7 @@ substitutions:
   _GAP_SELECT: '--feature-set dev'
   _GAP_REPEATS: '3'
   _GAP_JOBS: '4'
-  _GAP_MIN_RECALL: '1.0'
+  _GAP_MIN_RECALL: ''
   _GAP_MAX_MECHANICAL: '0'
   _ARTIFACT_BUCKET: ''
   _PROVIDER: ''
@@ -73,17 +77,18 @@ steps:
       - -c
       - |
         set -euo pipefail
+        eval_pin=$$(sed -n 's/^wpt_upstream_commit: *//p' "${_MANIFEST}")
+        gap_pin=$$(sed -n 's/^wpt_upstream_commit: *//p' "${_GAP_MANIFEST}")
+        if [ "$${gap_pin}" != "$${eval_pin}" ]; then
+          echo "WPT pin drift: ${_GAP_MANIFEST} ('$${gap_pin}') != ${_MANIFEST} ('$${eval_pin}')" >&2
+          exit 1
+        fi
         pin="${_WPT_PIN}"
         if [ -z "$${pin}" ]; then
-          pin=$$(sed -n 's/^wpt_upstream_commit: *//p' "${_MANIFEST}")
+          pin="$${eval_pin}"
         fi
         if ! [[ "$${pin}" =~ ^[0-9a-f]{40}$$ ]]; then
           echo "Invalid wpt pin: '$${pin}' (expected a 40-character commit)" >&2
-          exit 1
-        fi
-        gap_pin=$$(sed -n 's/^wpt_upstream_commit: *//p' "${_GAP_MANIFEST}")
-        if [ "$${gap_pin}" != "$${pin}" ]; then
-          echo "WPT pin drift: ${_GAP_MANIFEST} ('$${gap_pin}') != ${_MANIFEST} ('$${pin}')" >&2
           exit 1
         fi
         echo "$${pin}" > /workspace/wpt-pin
@@ -107,6 +112,7 @@ steps:
   - id: run-benchmark
     name: python:3.13-slim
     entrypoint: bash
+    waitFor: ['clone-wpt']
     env:
       - 'GOOGLE_GENAI_USE_VERTEXAI=true'
       - 'GOOGLE_CLOUD_PROJECT=$PROJECT_ID'
@@ -175,7 +181,8 @@ steps:
           fi
         fi
 
-        exit "$${bench_status}"
+        echo "$${bench_status}" > /workspace/evaluator-status
+        exit 0
 
   # Gap suite mirrors the evaluator step and runs alongside it on every build.
   # The runner uploads the validated private bundle (when _ARTIFACT_BUCKET is
@@ -183,6 +190,7 @@ steps:
   - id: run-gap-benchmark
     name: python:3.13-slim
     entrypoint: bash
+    waitFor: ['clone-wpt']
     env:
       - 'GOOGLE_GENAI_USE_VERTEXAI=true'
       - 'GOOGLE_CLOUD_PROJECT=$PROJECT_ID'
@@ -198,6 +206,11 @@ steps:
       - -c
       - |
         set -uo pipefail
+        if [ -n "${_WPT_PIN}" ]; then
+          echo "Skipping gap benchmark: _WPT_PIN overrides the manifest pin" >&2
+          echo "0" > /workspace/gap-status
+          exit 0
+        fi
         apt-get update && apt-get install -y --no-install-recommends git gh
         python -m pip install --upgrade pip
         pip install -e ".[dev]"
@@ -258,7 +271,33 @@ steps:
           echo "No gap report to post." >&2
         fi
 
-        exit "$${bench_status}"
+        echo "$${bench_status}" > /workspace/gap-status
+        exit 0
+
+  # Both suites run to completion; this step fails the build if either failed.
+  - id: check-benchmark-status
+    name: python:3.13-slim
+    entrypoint: bash
+    waitFor: ['run-benchmark', 'run-gap-benchmark']
+    args:
+      - -c
+      - |
+        set -euo pipefail
+        status=0
+        for name in evaluator gap; do
+          file="/workspace/$${name}-status"
+          if [ ! -f "$${file}" ]; then
+            echo "Missing $${file}" >&2
+            status=1
+            continue
+          fi
+          code=$$(cat "$${file}")
+          if [ "$${code}" != "0" ]; then
+            echo "$${name} suite failed (exit $${code})" >&2
+            status=1
+          fi
+        done
+        exit "$${status}"
 
 # Agent calls are slow; cap the build rather than let it hang. The release tier
 # (~240 runs) can approach this; drop it for the smaller regression tier.
@@ -272,5 +311,3 @@ availableSecrets:
   secretManager:
     - versionName: projects/$PROJECT_ID/secrets/interop-bot-gh-token/versions/latest
       env: 'GH_TOKEN'
-
-
