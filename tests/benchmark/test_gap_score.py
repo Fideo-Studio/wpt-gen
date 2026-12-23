@@ -30,7 +30,7 @@ from benchmark.gap_score_report import (
     provenance_section,
     write_score,
 )
-from benchmark.gap_scoring import GapScoreSummary
+from benchmark.gap_scoring import GapScoreSummary, RepeatGapCounts
 
 
 def _summary() -> GapScoreSummary:
@@ -201,7 +201,7 @@ def test_catalog_section_is_aggregate_only(tmp_path: Path) -> None:
 
     assert section == {
         "validation": {"ok": False, "failures": 1},
-        "artifacts": ["runs/foo/rep-0/catalog_matches.json"],
+        "artifacts": ["runs/foo/rep-0/"],
         "gap": {"matched": 4, "total": 4},
         "partial": {"matched": 3, "total": 6},
         "covered": {
@@ -218,8 +218,52 @@ def test_catalog_section_is_aggregate_only(tmp_path: Path) -> None:
         "gap-id",
         "covered-id",
         "raw problem text",
+        "catalog_matches.json",
+        "judge_verdicts.json",
     ]:
         assert sentinel not in serialized
+
+
+def test_catalog_section_includes_repeat_gap_counts(tmp_path: Path) -> None:
+    out = tmp_path / "out"
+    repeats = RepeatGapCounts(
+        per_repeat=(11, None, 11), every_repeat=0, total=14
+    )
+
+    section = catalog_section(
+        out, _catalog_score(), [], [], repeat_gaps=repeats
+    )
+
+    assert section["repeat_gaps"] == {
+        "per_repeat": [11, None, 11],
+        "every_repeat": 0,
+        "total": 14,
+    }
+    assert "gap-id" not in json.dumps(section)
+
+
+def test_build_report_markdown_omits_judge_evidence() -> None:
+    report = _catalog_report()
+    report["entries"][0]["catalog"]["judge"] = {
+        "reviewed": 1,
+        "matched": 1,
+        "failures": 0,
+        "evidence": "SENTINEL-EVIDENCE",
+        "reason": "SENTINEL-REASON",
+        "raw_prompt": "SENTINEL-PROMPT",
+    }
+
+    markdown = build_report_markdown(report)
+
+    assert "1/1" in markdown
+    for sentinel in [
+        "SENTINEL-EVIDENCE",
+        "SENTINEL-REASON",
+        "SENTINEL-PROMPT",
+        "catalog_matches.json",
+        "judge_verdicts.json",
+    ]:
+        assert sentinel not in markdown
 
 
 def test_catalog_section_without_a_catalog_omits_counts(
@@ -243,6 +287,11 @@ def _catalog_report(validation_failures: int = 0) -> dict[str, Any]:
                 "flip_rate": 0.0,
                 "catalog": {
                     "gap": {"matched": 4, "total": 4},
+                    "repeat_gaps": {
+                        "per_repeat": [4, 3, 4],
+                        "every_repeat": 3,
+                        "total": 4,
+                    },
                     "partial": {"matched": 3, "total": 6},
                     "covered": {
                         "suggestions": 20,
@@ -254,9 +303,7 @@ def _catalog_report(validation_failures: int = 0) -> dict[str, Any]:
                         "ok": validation_failures == 0,
                         "failures": validation_failures,
                     },
-                    "artifacts": [
-                        "runs/audiolistener/rep-0/catalog_matches.json"
-                    ],
+                    "artifacts": ["runs/audiolistener/rep-0/"],
                 },
             }
         ],
@@ -267,12 +314,29 @@ def test_build_report_markdown_renders_catalog_match() -> None:
     report = build_report_markdown(_catalog_report())
 
     assert "## Catalog match" in report
-    assert "| audiolistener | 4/4 | 3/6 | 20 | n/a | n/a | ok |" in report
+    assert (
+        "| audiolistener | 4/4 | 4/4, 3/4, 4/4 | 3/4 "
+        "| 3/6 | 20 | n/a | n/a | ok |"
+    ) in report
 
 
 def test_build_report_markdown_reports_catalog_validation_failures() -> None:
     report = build_report_markdown(_catalog_report(validation_failures=2))
 
     assert (
-        "| audiolistener | 4/4 | 3/6 | 20 | n/a | n/a | failed (2) |" in report
-    )
+        "| audiolistener | 4/4 | 4/4, 3/4, 4/4 | 3/4 "
+        "| 3/6 | 20 | n/a | n/a | failed (2) |"
+    ) in report
+
+
+def test_build_report_markdown_marks_errored_repeat_failed() -> None:
+    report = _catalog_report()
+    report["entries"][0]["catalog"]["repeat_gaps"] = {
+        "per_repeat": [4, None, 4],
+        "every_repeat": 0,
+        "total": 4,
+    }
+
+    markdown = build_report_markdown(report)
+
+    assert "| audiolistener | 4/4 | 4/4, failed, 4/4 | 0/4 |" in markdown

@@ -70,20 +70,34 @@ def test_no_other_copies_of_the_pin() -> None:
     assert _load(CLOUDBUILD_PATH)["substitutions"]["_WPT_PIN"] == ""
 
 
-def _clone_script() -> str:
-    """The clone-wpt step's script, with Cloud Build's substitutions applied
-    the way Cloud Build applies them (`$$` -> `$`), with a `{wpt_pin}`
-    placeholder for the `_WPT_PIN` value."""
+def _clone_script(tmp_path: Path) -> str:
+    """The read-wpt-pin and clone-wpt scripts, with substitutions applied.
+
+    Cloud Build applies `${_WPT_PIN}`, `${_MANIFEST}`, and `${_GAP_MANIFEST}`,
+    then rewrites `$$` to `$`. The pin file is redirected into ``tmp_path`` so
+    the steps can run outside Cloud Build.
+    """
     steps = _load(CLOUDBUILD_PATH)["steps"]
-    step = next(s for s in steps if s.get("id") == "clone-wpt")
-    script = str(step["args"][-1])
-    return script.replace("${_WPT_PIN}", "{wpt_pin}").replace("$$", "$")
+    ids = ("read-wpt-pin", "clone-wpt")
+    scripts = [
+        str(next(s for s in steps if s.get("id") == step_id)["args"][-1])
+        for step_id in ids
+    ]
+    substitutions = _load(CLOUDBUILD_PATH)["substitutions"]
+    return (
+        "\n".join(scripts)
+        .replace("${_WPT_PIN}", "{wpt_pin}")
+        .replace("${_MANIFEST}", str(substitutions["_MANIFEST"]))
+        .replace("${_GAP_MANIFEST}", str(substitutions["_GAP_MANIFEST"]))
+        .replace("/workspace/wpt-pin", str(tmp_path / "wpt-pin"))
+        .replace("$$", "$")
+    )
 
 
 def _run_clone(
     tmp_path: Path, wpt_pin: str
 ) -> subprocess.CompletedProcess[str]:
-    """Runs the clone step against a fake `git` that logs its arguments."""
+    """Runs the pin and clone steps against a fake `git` that logs args."""
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     fake_git = bin_dir / "git"
@@ -91,7 +105,7 @@ def _run_clone(
     fake_git.chmod(fake_git.stat().st_mode | stat.S_IEXEC)
     env = {**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"}
     return subprocess.run(
-        ["bash", "-c", _clone_script().replace("{wpt_pin}", wpt_pin)],
+        ["bash", "-c", _clone_script(tmp_path).replace("{wpt_pin}", wpt_pin)],
         cwd=REPO_ROOT,
         env=env,
         capture_output=True,
@@ -117,3 +131,18 @@ def test_cloudbuild_rejects_a_malformed_pin_override(tmp_path: Path) -> None:
     assert result.returncode == 1
     assert "Invalid wpt pin" in result.stderr
     assert not (tmp_path / "git.log").exists()
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
+def test_cloudbuild_allows_pin_override_without_drift_failure(
+    tmp_path: Path,
+) -> None:
+    override = "0" * 40
+    result = _run_clone(tmp_path, wpt_pin=override)
+
+    assert result.returncode == 0, result.stderr
+    assert "WPT pin drift" not in result.stderr
+    assert (
+        f"-C /workspace/wpt checkout {override}"
+        in (tmp_path / "git.log").read_text()
+    )

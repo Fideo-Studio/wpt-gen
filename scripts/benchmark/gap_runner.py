@@ -16,8 +16,8 @@
 
 Runs a black-box requirements extraction and coverage audit for each manifest
 entry, scores the current gap analysis, and writes ``report.json``,
-``report.md``, and ``score.json``. No generated tests are produced or scored
-on this path.
+``report.md``, ``score.json``, and ``gap-summary.json``. No generated tests are
+produced or scored on this path.
 """
 
 from __future__ import annotations
@@ -31,7 +31,7 @@ import shutil
 import subprocess
 import sys
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -87,6 +87,14 @@ from benchmark.gap_scoring import (  # noqa: E402
     check_run_mechanics,
     resolve_run_model_provider,
     summarize_flip_rates,
+    summarize_gap_recalls,
+    summarize_repeat_gaps,
+)
+from benchmark.gap_upload import (  # noqa: E402
+    create_gcs_upload_backend,
+    parse_report_bucket,
+    upload_bundle,
+    write_gap_summary,
 )
 from benchmark.manifest import ManifestError  # noqa: E402
 from wptgen.config import (  # noqa: E402
@@ -96,6 +104,8 @@ from wptgen.config import (  # noqa: E402
 )
 from wptgen.models import WorkflowPhase  # noqa: E402
 from wptgen.phases.report_render import RequirementAudit  # noqa: E402
+
+REPORT_PR_ENV_VARS = ("GAP_PR_NUMBER", "PR_NUMBER")
 
 MAX_RETRIES = 3
 BASE_BACKOFF_SECONDS = 5.0
@@ -545,6 +555,16 @@ def discover_gap_runs(
     return present, found
 
 
+def resolve_report_pr(environ: Mapping[str, str] | None = None) -> str | None:
+    """Resolve the PR number recorded in private upload metadata."""
+    env = os.environ if environ is None else environ
+    for name in REPORT_PR_ENV_VARS:
+        value = env.get(name)
+        if value:
+            return value
+    return None
+
+
 def _build_parser() -> argparse.ArgumentParser:
     """Build the gap-suite CLI parser."""
     parser = argparse.ArgumentParser(description=__doc__)
@@ -584,7 +604,10 @@ def _build_parser() -> argparse.ArgumentParser:
         "--min-gap-recall",
         type=float,
         default=None,
-        help="Fail when worst-entry or aggregate gap recall is below this.",
+        help=(
+            "Fail when worst-entry, aggregate, or lowest-repeat gap recall "
+            "is below this."
+        ),
     )
     parser.add_argument(
         "--max-mechanical-issues",
@@ -598,6 +621,13 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional local cache directory for private judge verdicts.",
     )
+    parser.add_argument(
+        "--report-bucket",
+        default=None,
+        help=(
+            "Private GCS bucket for full run bundles. Local runs stay on disk."
+        ),
+    )
     return parser
 
 
@@ -609,11 +639,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.jobs < 1:
         raise GapHarnessError("--jobs must be at least 1")
 
+    report_bucket = args.report_bucket
+    build_id = os.environ.get("BUILD_ID")
+    if report_bucket:
+        parse_report_bucket(report_bucket)
+        if not build_id:
+            raise GapHarnessError("bucket upload requires BUILD_ID")
+
     manifest = load_gap_manifest(args.manifest)
     pin = manifest.wpt_upstream_commit
     canary = manifest.canary
     web_features_commit = manifest.web_features_commit
     commit = repo_commit()
+    if report_bucket and not commit:
+        raise GapHarnessError("bucket upload requires a repo commit")
     selected = select_gap_entries(manifest, args.feature_set)
     repeats = args.repeats
     if args.score_only:
@@ -691,6 +730,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     frozen_ids_by_entry: dict[str, set[str]] = {}
     catalog_scores: dict[str, list[CatalogScore]] = {}
     catalog_artifacts: dict[str, list[Path]] = {}
+    repeat_gap_ids: dict[str, dict[str, set[str] | None]] = {
+        entry.id: {f"rep-{rep}": None for rep in range(repeats)}
+        for entry in selected
+    }
     for entry, rep, rep_dir in tasks:
         try:
             payload, input_ids = load_repeat_inputs(rep_dir)
@@ -700,9 +743,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             continue
         frozen_ids_by_entry[entry.id] = input_ids
         repeats_by_entry.setdefault(entry.id, {})[f"rep-{rep}"] = payload
-        mechanical_failures += len(
-            check_run_mechanics(rep_dir, payload, input_ids, pin, canary)
-        )
+        issues = check_run_mechanics(rep_dir, payload, input_ids, pin, canary)
+        mechanical_failures += len(issues)
+        if any(issue.startswith("errored_run_is_error") for issue in issues):
+            continue
 
         entry_catalog = catalogs.get(entry.id)
         if entry_catalog is None:
@@ -741,6 +785,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 judge_reviewed=judge_reviewed,
             )
             score.judge_failures = judge_failures
+            repeat_gap_ids[entry.id][f"rep-{rep}"] = score.gap_matched_ids
             artifact = write_catalog_matches(
                 rep_dir, entry_catalog, matches, problems
             )
@@ -783,9 +828,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         for entry in selected
         if entry.id in catalog_results
     }
+    repeat_gaps = {
+        entry.id: summarize_repeat_gaps(
+            repeat_gap_ids[entry.id], catalog_results[entry.id].gap.total
+        )
+        for entry in selected
+        if entry.id in catalog_results
+    }
     gate_failures = check_gap_quality_gates(
         mechanical_failures=mechanical_failures,
         gap_recalls=gap_recalls,
+        repeat_gaps=repeat_gaps,
         thresholds=thresholds,
     )
     report_json: dict[str, Any] = {
@@ -815,6 +868,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     catalog_results.get(entry.id),
                     catalog_problems.get(entry.id, []),
                     catalog_artifacts.get(entry.id, []),
+                    repeat_gaps.get(entry.id),
                 ),
             }
             for entry in selected
@@ -827,6 +881,43 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     report_md = build_report_markdown(report_json)
     (args.out / "report.md").write_text(report_md, encoding="utf-8")
+
+    recalls = summarize_gap_recalls(gap_recalls)
+    status = "fail" if gate_failures else "pass"
+    write_gap_summary(
+        args.out,
+        status=status,
+        worst_gap_recall=recalls["worst"],
+        aggregate_gap_recall=recalls["aggregate"],
+        mechanical_failures=mechanical_failures,
+        judge_failures=sum(
+            result.judge_failures for result in catalog_results.values()
+        ),
+        wpt_pin=pin,
+        commit=commit,
+        build_id=build_id,
+        catalog_sha256s=catalog_hashes,
+    )
+
+    if report_bucket:
+        if build_id is None or commit is None:
+            raise GapHarnessError(
+                "bucket upload requires BUILD_ID and a repo commit"
+            )
+        try:
+            upload_bundle(
+                bundle_dir=args.out,
+                backend=create_gcs_upload_backend(report_bucket),
+                commit=commit,
+                build_id=build_id,
+                wpt_pin=pin,
+                status=status,
+                pr=resolve_report_pr(),
+            )
+        except Exception as exc:
+            sys.stderr.write(f"[warn] bundle upload failed: {exc}\n")
+        else:
+            sys.stderr.write(f"[upload] {report_bucket}/{commit}/{build_id}/\n")
 
     for failure in gate_failures:
         sys.stderr.write(f"[gate] {failure}\n")

@@ -40,8 +40,27 @@
 #                   reads `wpt_upstream_commit` from benchmarks/manifest.yaml,
 #                   the single source for the pin. Set it only to try another
 #                   commit; the harness then warns that HEAD differs from the
-#                   manifest.
+#                   manifest and the gap suite is skipped (its preflight
+#                   requires the manifest pin). Drift between the two
+#                   manifests is still checked.
+#   _GAP_MIN_RECALL gap recall gate; blank makes recall report-only.
+#
+# Both the evaluator and gap suites run on every build, with separate
+# substitution sets (setting _WPT_PIN skips the gap suite). The gap suite runs
+# after the evaluator because both use /workspace/wpt. Each records its exit
+# status in /workspace; check-benchmark-status fails the build if either failed.
+# Bundle uploads are gated by `_ARTIFACT_BUCKET`; an empty value keeps bundles
+# local and needs no cloud credentials.
 substitutions:
+  _MANIFEST: 'benchmarks/manifest.yaml'
+  _GAP_MANIFEST: 'benchmarks/gap/manifest.yaml'
+  _CATALOG_DIR: 'benchmarks/gap/catalogs'
+  _GAP_SELECT: '--feature-set dev'
+  _GAP_REPEATS: '3'
+  _GAP_JOBS: '4'
+  _GAP_MIN_RECALL: ''
+  _GAP_MAX_MECHANICAL: '0'
+  _ARTIFACT_BUCKET: ''
   _PROVIDER: ''
   _JOBS: '16'
   _REPEATS: '8'
@@ -52,6 +71,29 @@ substitutions:
   _PR_NUMBER: ''
 
 steps:
+  - id: read-wpt-pin
+    name: python:3.13-slim
+    entrypoint: bash
+    args:
+      - -c
+      - |
+        set -euo pipefail
+        eval_pin=$$(sed -n 's/^wpt_upstream_commit: *//p' "${_MANIFEST}")
+        gap_pin=$$(sed -n 's/^wpt_upstream_commit: *//p' "${_GAP_MANIFEST}")
+        if [ "$${gap_pin}" != "$${eval_pin}" ]; then
+          echo "WPT pin drift: ${_GAP_MANIFEST} ('$${gap_pin}') != ${_MANIFEST} ('$${eval_pin}')" >&2
+          exit 1
+        fi
+        pin="${_WPT_PIN}"
+        if [ -z "$${pin}" ]; then
+          pin="$${eval_pin}"
+        fi
+        if ! [[ "$${pin}" =~ ^[0-9a-f]{40}$$ ]]; then
+          echo "Invalid wpt pin: '$${pin}' (expected a 40-character commit)" >&2
+          exit 1
+        fi
+        echo "$${pin}" > /workspace/wpt-pin
+
   - id: clone-wpt
     name: gcr.io/cloud-builders/git
     entrypoint: bash
@@ -59,14 +101,7 @@ steps:
       - -c
       - |
         set -euo pipefail
-        pin="${_WPT_PIN}"
-        if [ -z "$${pin}" ]; then
-          pin=$$(sed -n 's/^wpt_upstream_commit: *//p' benchmarks/manifest.yaml)
-        fi
-        if ! [[ "$${pin}" =~ ^[0-9a-f]{40}$$ ]]; then
-          echo "Invalid wpt pin: '$${pin}' (expected a 40-character commit)" >&2
-          exit 1
-        fi
+        pin=$$(cat /workspace/wpt-pin)
         echo "Checking out wpt at $${pin}"
         git clone --filter=blob:none \
           https://github.com/web-platform-tests/wpt.git /workspace/wpt
@@ -78,6 +113,7 @@ steps:
   - id: run-benchmark
     name: python:3.13-slim
     entrypoint: bash
+    waitFor: ['clone-wpt']
     env:
       - 'GOOGLE_GENAI_USE_VERTEXAI=true'
       - 'GOOGLE_CLOUD_PROJECT=$PROJECT_ID'
@@ -112,7 +148,7 @@ steps:
         fi
 
         python scripts/benchmark/run_benchmark.py \
-          --manifest benchmarks/manifest.yaml \
+          --manifest "${_MANIFEST}" \
           --wpt-dir /workspace/wpt \
           --jobs "${_JOBS}" \
           --repeats "${_REPEATS}" \
@@ -146,7 +182,125 @@ steps:
           fi
         fi
 
-        exit "$${bench_status}"
+        echo "$${bench_status}" > /workspace/evaluator-status
+        exit 0
+
+  # Gap suite mirrors the evaluator step and runs after it on every build.
+  # It needs its own wait because both suites use /workspace/wpt; the evaluator
+  # still exits 0 on failure, so this step runs even after a failed evaluator.
+  # The runner uploads the validated private bundle (when _ARTIFACT_BUCKET is
+  # configured) before it returns; only the aggregate report.md is commented.
+  - id: run-gap-benchmark
+    name: python:3.13-slim
+    entrypoint: bash
+    waitFor: ['run-benchmark']
+    env:
+      - 'GOOGLE_GENAI_USE_VERTEXAI=true'
+      - 'GOOGLE_CLOUD_PROJECT=$PROJECT_ID'
+      - 'GOOGLE_CLOUD_LOCATION=global'
+      - 'COMMIT_SHA=$COMMIT_SHA'
+      - 'BUILD_ID=$BUILD_ID'
+      - 'PR_NUMBER=$_PR_NUMBER'
+      - 'HEAD_BRANCH=$_HEAD_BRANCH'
+      - 'BRANCH_NAME=$BRANCH_NAME'
+      - 'REPO_NAME=$REPO_FULL_NAME'
+    secretEnv: ['GH_TOKEN']
+    args:
+      - -c
+      - |
+        set -uo pipefail
+        if [ -n "${_WPT_PIN}" ]; then
+          echo "Skipping gap benchmark: _WPT_PIN overrides the manifest pin" >&2
+          echo "0" > /workspace/gap-status
+          exit 0
+        fi
+        apt-get update && apt-get install -y --no-install-recommends git gh
+        python -m pip install --upgrade pip
+        pip install -e ".[dev]"
+        mkdir -p /workspace/bench-runs/gap
+
+        set +e
+        gap_args=()
+        if [ -n "${_PROVIDER}" ]; then
+          gap_args+=(--provider "${_PROVIDER}")
+        fi
+        if [ -n "${_GAP_SELECT}" ]; then
+          read -r -a gap_select <<< "${_GAP_SELECT}"
+          gap_args+=("$${gap_select[@]}")
+        fi
+        if [ -n "${_GAP_REPEATS}" ]; then
+          gap_args+=(--repeats "${_GAP_REPEATS}")
+        fi
+        if [ -n "${_GAP_JOBS}" ]; then
+          gap_args+=(--jobs "${_GAP_JOBS}")
+        fi
+        if [ -n "${_GAP_MIN_RECALL}" ]; then
+          gap_args+=(--min-gap-recall "${_GAP_MIN_RECALL}")
+        fi
+        gap_args+=(--max-mechanical-issues "${_GAP_MAX_MECHANICAL}")
+        if [ -n "${_ARTIFACT_BUCKET}" ]; then
+          gap_args+=(--report-bucket "${_ARTIFACT_BUCKET}")
+        fi
+
+        python scripts/benchmark/gap_runner.py \
+          --manifest "${_GAP_MANIFEST}" \
+          --catalog-dir "${_CATALOG_DIR}" \
+          --wpt-dir /workspace/wpt \
+          --out /workspace/bench-runs/gap \
+          "$${gap_args[@]}"
+        bench_status=$$?
+        set -e
+
+        gap_report=/workspace/bench-runs/gap/report.md
+        if [ -f "$${gap_report}" ]; then
+          echo "=================== GAP BENCHMARK REPORT ==================="
+          cat "$${gap_report}"
+          echo "============================================================="
+
+          pr_target="$${PR_NUMBER:-$${HEAD_BRANCH:-$${BRANCH_NAME}}}"
+          if [ -n "$${pr_target}" ] && [ "$${pr_target}" != "main" ] && [ -n "$${GH_TOKEN:-}" ]; then
+            if ! [[ "$${pr_target}" =~ ^[0-9]+$$ ]]; then
+              resolved_pr=$$(gh pr list --repo "$${REPO_NAME:-GoogleChromeLabs/wpt-gen}" --head "$${pr_target}" --json number -q '.[0].number' 2>/dev/null || true)
+              if [ -n "$${resolved_pr}" ]; then
+                pr_target="$${resolved_pr}"
+              fi
+            fi
+            echo "Posting gap benchmark report to PR ($${pr_target})..."
+            gh pr comment "$${pr_target}" \
+              --repo "$${REPO_NAME:-GoogleChromeLabs/wpt-gen}" \
+              --body-file "$${gap_report}" || true
+          fi
+        else
+          echo "No gap report to post." >&2
+        fi
+
+        echo "$${bench_status}" > /workspace/gap-status
+        exit 0
+
+  # Both suites run to completion; this step fails the build if either failed.
+  - id: check-benchmark-status
+    name: python:3.13-slim
+    entrypoint: bash
+    waitFor: ['run-benchmark', 'run-gap-benchmark']
+    args:
+      - -c
+      - |
+        set -euo pipefail
+        status=0
+        for name in evaluator gap; do
+          file="/workspace/$${name}-status"
+          if [ ! -f "$${file}" ]; then
+            echo "Missing $${file}" >&2
+            status=1
+            continue
+          fi
+          code=$$(cat "$${file}")
+          if [ "$${code}" != "0" ]; then
+            echo "$${name} suite failed (exit $${code})" >&2
+            status=1
+          fi
+        done
+        exit "$${status}"
 
 # Agent calls are slow; cap the build rather than let it hang. The release tier
 # (~240 runs) can approach this; drop it for the smaller regression tier.
@@ -160,5 +314,3 @@ availableSecrets:
   secretManager:
     - versionName: projects/$PROJECT_ID/secrets/interop-bot-gh-token/versions/latest
       env: 'GH_TOKEN'
-
-

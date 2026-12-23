@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 from collections import Counter
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -54,6 +55,15 @@ class GapQualityThresholds:
 
     min_gap_recall: float | None = None
     max_mechanical_issues: int = 0
+
+
+@dataclass(frozen=True)
+class RepeatGapCounts:
+    """Gap match counts per repeat and in every repeat."""
+
+    per_repeat: tuple[int | None, ...]  # None marks an errored repeat
+    every_repeat: int
+    total: int
 
 
 class GapHarnessError(RuntimeError):
@@ -251,11 +261,48 @@ def _recall(matched: int, total: int) -> float:
     return matched / total
 
 
+def summarize_gap_recalls(
+    gap_recalls: Mapping[str, tuple[int, int]],
+) -> dict[str, float]:
+    """Return worst-entry and aggregate recall for the selected entries."""
+    matched = sum(matched for matched, _ in gap_recalls.values())
+    total = sum(total for _, total in gap_recalls.values())
+    worst = min(
+        (_recall(matched, total) for matched, total in gap_recalls.values()),
+        default=1.0,
+    )
+    return {"worst": worst, "aggregate": _recall(matched, total)}
+
+
+def summarize_repeat_gaps(
+    gap_ids_by_repeat: Mapping[str, set[str] | None],
+    total: int,
+) -> RepeatGapCounts:
+    """Count gap behaviors matched per repeat and matched in every repeat.
+
+    Errored repeats remain in the counts as ``None`` and force ``every_repeat``
+    to zero instead of being dropped from the intersection.
+    """
+    counts: list[int | None] = []
+    sets: list[set[str]] = []
+    for ids in gap_ids_by_repeat.values():
+        if ids is None:
+            counts.append(None)
+        else:
+            counts.append(len(ids))
+            sets.append(ids)
+    every = (
+        len(set.intersection(*sets)) if len(sets) == len(counts) and sets else 0
+    )
+    return RepeatGapCounts(tuple(counts), every, total)
+
+
 def check_gap_quality_gates(
     *,
     mechanical_failures: int,
     gap_recalls: dict[str, tuple[int, int]],
     thresholds: GapQualityThresholds,
+    repeat_gaps: Mapping[str, RepeatGapCounts] | None = None,
 ) -> list[str]:
     """Return one message per breached threshold (empty = all pass)."""
     failures: list[str] = []
@@ -277,6 +324,18 @@ def check_gap_quality_gates(
                     f"gap recall for {entry_id} {got:.4g} "
                     f"({matched}/{total}) < {thresholds.min_gap_recall}"
                 )
+            counts = (repeat_gaps or {}).get(entry_id)
+            if counts is not None and counts.per_repeat:
+                lowest = min(
+                    0 if count is None else count for count in counts.per_repeat
+                )
+                worst_repeat = _recall(lowest, counts.total)
+                if worst_repeat < thresholds.min_gap_recall:
+                    failures.append(
+                        f"lowest repeat gap recall for {entry_id} "
+                        f"{worst_repeat:.4g} ({lowest}/{counts.total}) "
+                        f"< {thresholds.min_gap_recall}"
+                    )
         aggregate = _recall(total_matched, total_count)
         if aggregate < thresholds.min_gap_recall:
             failures.append(
