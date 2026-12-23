@@ -92,8 +92,10 @@ def test_evaluator_and_gap_steps_run_on_every_build() -> None:
     assert "_SUITE" not in gap_script
     assert "scripts/benchmark/run_benchmark.py" in eval_script
     assert "scripts/benchmark/gap_runner.py" in gap_script
+    # Gap runs after evaluator because both mutate /workspace/wpt; the
+    # evaluator still exits 0 on failure so the gap suite still runs.
     assert _step("run-benchmark")["waitFor"] == ["clone-wpt"]
-    assert _step("run-gap-benchmark")["waitFor"] == ["clone-wpt"]
+    assert _step("run-gap-benchmark")["waitFor"] == ["run-benchmark"]
     assert "/workspace/evaluator-status" in eval_script
     assert "/workspace/gap-status" in gap_script
 
